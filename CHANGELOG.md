@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until v1.0.0, a minor release may change the API; each such change is listed under Changed or Removed and starts with **Breaking:**.
 
-## [0.9.0]: https://github.com/novabyte/provet/releases/tag/v0.9.0
+## [Unreleased]
+
+## [0.9.0] - 2026-12-11
 
 The first preview release, v0.9.0. It requires Go 1.26 or later, and custom rules assume a 64-bit platform.
 
@@ -27,4 +29,5 @@ The first preview release, v0.9.0. It requires Go 1.26 or later, and custom rule
 - `New` rejects `WithFunction` functions that can't be called or would hide another function, a keyword or a variable.
 - Custom rules don't depend on the host's time zone: `now` is in UTC by default, `date` parses in UTC, and `timezone`, `date` with a time zone and the `Local` method are compilation errors. Names starting with `$` are reserved.
 
-[Unreleased]: https://github.com/novabyte/provet/commits/main
+[Unreleased]: https://github.com/novabyte/provet/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/novabyte/provet/releases/tag/v0.9.0
