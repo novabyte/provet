@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until v1.0.0, a minor release may change the API; each such change is listed under Changed or Removed and starts with **Breaking:**.
 
-## [Unreleased]
+## [0.9.0]: https://github.com/novabyte/provet/releases/tag/v0.9.0
 
 The first preview release, v0.9.0. It requires Go 1.26 or later, and custom rules assume a 64-bit platform.
 
