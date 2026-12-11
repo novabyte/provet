@@ -868,7 +868,7 @@ func (a *analyzer) call(n *ast.CallNode, g guards) error {
 		errs = append(errs, a.visit(arg, g, useValue))
 	}
 	if id, ok := n.Callee.(*ast.IdentifierNode); ok && id.Value == "unique" && len(n.Arguments) == 1 {
-		errs = append(errs, a.items(n.Arguments[0], "unique", false, g))
+		errs = append(errs, a.items(n.Arguments[0], "unique", false, g), uniqueItems(n.Arguments[0]))
 	}
 	return errors.Join(errs...)
 }
@@ -1019,6 +1019,51 @@ func uniqItems(list ast.Node) error {
 		return fmt.Errorf("the items of %s are lists, maps or messages, which uniq can't compare; it takes numbers, strings, bytes, bools, timestamps and durations", text(list))
 	}
 	return nil
+}
+
+// uniqueItems rejects lists whose items unique can't compare. Items of
+// unknown type, such as those of google.protobuf.Value, are left for unique
+// to check when it runs.
+func uniqueItems(list ast.Node) error {
+	var found string
+	if lit, ok := list.(*ast.ArrayNode); ok {
+		for _, item := range lit.Nodes {
+			if found = notUnique(item.Nature().Type); found != "" {
+				break
+			}
+		}
+	} else if nt := list.Nature(); nt.Kind == reflect.Slice || nt.Kind == reflect.Array {
+		found = notUnique(nt.Elem(nil).Type)
+	}
+	if found != "" {
+		return fmt.Errorf("the items of %s are %s, which unique can't compare; it takes ints, uints, floats, strings, bytes and bools", text(list), found)
+	}
+	return nil
+}
+
+// notUnique describes values of type t if unique can't compare them, and
+// returns "" if it can or t is unknown.
+func notUnique(t reflect.Type) string {
+	switch {
+	case t == nil || t.Kind() == reflect.Interface:
+		return ""
+	case t == timeType:
+		return "timestamps"
+	case t == reflect.TypeFor[time.Duration]():
+		return "durations"
+	}
+	switch t {
+	case reflect.TypeFor[int](), reflect.TypeFor[uint](), reflect.TypeFor[float64](), reflect.TypeFor[string](),
+		reflect.TypeFor[[]byte](), reflect.TypeFor[bool]():
+		return ""
+	}
+	switch t.Kind() {
+	case reflect.Map:
+		return "maps or messages"
+	case reflect.Slice, reflect.Array:
+		return "lists"
+	}
+	return "of type " + t.String()
 }
 
 // checkDate rejects date with a time zone, which loads the time zone

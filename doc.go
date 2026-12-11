@@ -18,13 +18,14 @@
 // The package level Validate uses a shared Validator with the default
 // options. New creates one with options (ValidatorOption), such as
 // WithMessages or WithServices to compile rules up front, so a broken rule
-// fails startup. New then reports every rule that can't be built: the
-// *CompilationError if there is one, otherwise all of them joined with
-// errors.Join, which errors.AsType and errors.Is(err, ErrCompilation) still
-// match. Options that are also an Option, such as WithFailFast,
-// WithMaxViolations and WithNowFunc, can be given to New as defaults or to
-// Validate for one call, which also takes WithFilter; FieldMaskFilter
-// validates only what a partial update's field mask names.
+// fails startup. New then reports the first error of each message type and
+// of each field whose rules can't be built: the *CompilationError if there
+// is only one, otherwise the distinct ones joined with errors.Join, which
+// errors.AsType and errors.Is(err, ErrCompilation) still match. Options
+// that are also an Option, such as WithFailFast, WithMaxViolations and
+// WithNowFunc, can be given to New as defaults or to Validate for one call,
+// which also takes WithFilter; FieldMaskFilter validates only what a
+// partial update's field mask names.
 //
 // Validate takes the context of the call. It stops with the context's error
 // once the context is done, checking between messages, list items and map
@@ -41,10 +42,15 @@
 // paths and messages as Protovalidate. IPs and prefixes follow net/netip;
 // URIs follow RFC 3986. Map entries are checked in key order, so violations
 // come in a stable order. This version implements the buf.validate schema at
-// BSR commit 474a40234d2e, the version its go.mod requires. Rules this
-// version doesn't know, such as those of a newer Protovalidate that another
-// module of your build requires, are a compilation error unless
-// WithAllowUnknownRules is set, so none is skipped silently. Unlike
+// BSR commit 474a40234d2e, the version its go.mod requires.
+//
+// Rules it can't resolve are a compilation error, so none is skipped
+// silently: unknown fields in the rules, predefined rule extensions missing
+// from the extension type resolver (see WithExtensionTypeResolver), and
+// standard rules this version doesn't implement, such as those of a newer
+// buf.validate schema, including when another module of your build makes Go
+// select newer buf.validate Go types. WithAllowUnknownRules skips them
+// instead. CEL rules are a compilation error even then. Unlike
 // Protovalidate, which fails when it validates a non-empty list,
 // repeated.unique on message items is a compilation error.
 //
@@ -54,7 +60,7 @@
 // reports such values, and those out of range, as violations instead.
 //
 // A message named like a well-known type (google.protobuf.Duration, Any,
-// the wrappers, ...) must have that type's fields, as provet reads them:
+// the wrappers, ...) must have that type's fields, as Provet reads them:
 // otherwise every message type that refers to it, even through a field
 // without rules, fails to compile.
 //
@@ -66,13 +72,14 @@
 // github.com/novabyte/provet/provetpb/v1) in place of Protovalidate's CEL
 // fields:
 //
-//	Protovalidate (CEL)                  provet (Expr)
-//	(buf.validate.field).cel             (provet.v1.field).expr
-//	(buf.validate.field).cel_expression  (provet.v1.field).expression
-//	….repeated.items.cel                 (provet.v1.field).items.expr
-//	….map.keys.cel / ….map.values.cel    (provet.v1.field).keys.expr / .values.expr
-//	(buf.validate.message).cel           (provet.v1.message).expr
-//	(buf.validate.predefined).cel        (provet.v1.predefined).expr
+//	Protovalidate (CEL)                    Provet (Expr)
+//	(buf.validate.field).cel               (provet.v1.field).expr
+//	(buf.validate.field).cel_expression    (provet.v1.field).expression
+//	….repeated.items.cel                   (provet.v1.field).items.expr
+//	….map.keys.cel / ….map.values.cel      (provet.v1.field).keys.expr / .values.expr
+//	(buf.validate.message).cel             (provet.v1.message).expr
+//	(buf.validate.message).cel_expression  (provet.v1.message).expression
+//	(buf.validate.predefined).cel          (provet.v1.predefined).expr
 //
 // For example:
 //
@@ -119,9 +126,13 @@
 // rule's message) or a string (non-empty is a violation with that message).
 // Expressions are type checked when compiled: unknown functions, fields that
 // don't exist (of `this` or of messages nested in it), operations on
-// mismatched types and results that are neither bool nor string are
-// compilation errors. Integer +, - and * on two ints or two uints fail with
-// a RuntimeError when they overflow, as in CEL, rather than wrap around.
+// mismatched types and results whose type is known then and is neither bool
+// nor string are compilation errors. In recursive message types, a message
+// type that repeats on the way from `this` is an unchecked map[string]any,
+// as are the messages beyond the first 1000 message types the type of
+// `this` expands to: reading a field that doesn't exist from them isn't
+// caught. Integer +, - and * on two ints or two uints fail with a
+// RuntimeError when they overflow, as in CEL, rather than wrap around.
 //
 // Unsigned integers are numbers, also next to ints and values of unknown
 // type: comparisons, %, in, .., indexes, slices, max, min and sort compare
@@ -148,7 +159,7 @@
 //
 // # Unset fields
 //
-// Unlike CEL, which reads an unset field as its default value, provet reads
+// Unlike CEL, which reads an unset field as its default value, Provet reads
 // fields with presence (messages, wrappers, Timestamps, Durations, optional
 // and oneof fields, and every singular field in proto2 and editions) as nil
 // when they are unset. Such a field may be compared (`==` and `!=`; an
@@ -174,10 +185,18 @@
 // The check follows &&, ||, !, conditionals, variables declared with let and
 // the # of predicates. Methods, such as Year on a Timestamp, can't be called
 // on a value that can be nil, even with ?.: check it first. $env can't be
-// used. Indexes out of range, integer overflows, reduce over an empty list
-// without an initial value, uniq over google.protobuf.Value items that hold
-// lists or structs, and exceeding WithMaxRuleIterations still fail when the
-// rule runs.
+// used.
+//
+// Rules can still fail with a RuntimeError when they run, for reasons other
+// than unset fields: integer overflows, % by zero, indexes out of range,
+// negative shift counts, bytesToString on invalid UTF-8, builtins such as
+// date given input they can't parse, reduce over an empty list without an
+// initial value, exceeding WithMaxRuleIterations, and errors returned by
+// WithFunction functions. Values whose type is only known when the rule
+// runs fail then where a known type would fail to compile: a result that is
+// neither bool nor string, such as that of `this ?? true` on a
+// google.protobuf.Value field, and unique or uniq over items they can't
+// compare, such as google.protobuf.Value items that hold lists or structs.
 //
 // # Values
 //
@@ -207,9 +226,12 @@
 // isIpPrefix, isUri, isUriRef, isHostAndPort, isNan, isInf and unique, with
 // the arguments of their Protovalidate counterparts, and bytesToString, which
 // converts UTF-8 bytes to a string like CEL's string(bytes) and fails on
-// invalid UTF-8. WithFunction adds more, which can receive the context of
-// the Validate call; New fails if one can't be called or would hide
-// another function, a keyword or a variable.
+// invalid UTF-8. The items of unique must be strings, integers (enums
+// included), unsigned integers, floats, bools or bytes: items of other types
+// known when the rule compiles, such as Timestamps, Durations, messages,
+// lists and maps, are a compilation error. WithFunction adds more, which
+// can receive the context of the Validate call; New fails if one can't be
+// called or would hide another function, a keyword or a variable.
 //
 // # Errors
 //
@@ -234,7 +256,7 @@
 // Callers may change violations and build their own, to report other
 // failures in the same shape. ToProto converts violations to buf.validate
 // messages for error details; each call returns new messages. The rule path
-// of a custom field rule starts at its provet option, for example
+// of a custom field rule starts at its provet.v1 option, for example
 // `[provet.v1.field].items.expr[0]`; predefined rules keep Protovalidate's
 // path to the extension, such as `string.[acme.lowercase]`, and message
 // rules have none.

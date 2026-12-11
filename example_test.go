@@ -17,6 +17,36 @@ import (
 // The messages of these examples are declared in
 // internal/examplepb/v1/example.proto.
 
+// This example validates a CreateUserRequest, declared with these rules
+// (other fields omitted):
+//
+//	message CreateUserRequest {
+//	    option (provet.v1.message).expr = {
+//	        id: "create_user.marketing_age"
+//	        message: "marketing_opt_in requires an age of 16 or over"
+//	        expression: "!this.marketing_opt_in || (this.age != nil && this.age >= 16)"
+//	    };
+//
+//	    string name = 1 [
+//	        (buf.validate.field).string = {min_len: 2, max_len: 64},
+//	        (provet.v1.field).expr = {
+//	            id: "name.trimmed"
+//	            message: "must not start or end with whitespace"
+//	            expression: "this == trim(this)"
+//	        }
+//	    ];
+//	    string email = 2 [(buf.validate.field).string.email = true];
+//	    optional int32 age = 3 [(buf.validate.field).int32.gte = 0];
+//	    repeated string tags = 4 [
+//	        (buf.validate.field).repeated = {unique: true, items: {string: {max_len: 16}}},
+//	        (provet.v1.field).items.expr = {
+//	            id: "tags.lowercase"
+//	            message: "must be lowercase"
+//	            expression: "this == lower(this)"
+//	        }
+//	    ];
+//	    bool marketing_opt_in = 7;
+//	}
 func Example() {
 	// Compile the rules up front, so a broken rule fails startup.
 	v, err := provet.New(provet.WithMessages(&examplepbv1.CreateUserRequest{}))
@@ -44,6 +74,7 @@ func Example() {
 	// tags.lowercase             tags[1]  must be lowercase
 }
 
+// This example validates the CreateUserRequest of the package example.
 func ExampleValidator_Validate() {
 	v, err := provet.New(provet.WithMessages(&examplepbv1.CreateUserRequest{}))
 	if err != nil {
@@ -71,6 +102,18 @@ func ExampleValidator_Validate() {
 	// email string.email
 }
 
+// This example validates the user of an UpdateUserRequest:
+//
+//	message User {
+//	    string name = 1 [(buf.validate.field).string = {min_len: 2, max_len: 64}];
+//	    string email = 2 [(buf.validate.field).string.email = true];
+//	    Address address = 3;
+//	}
+//
+//	message UpdateUserRequest {
+//	    User user = 1 [(buf.validate.field).required = true];
+//	    google.protobuf.FieldMask update_mask = 2;
+//	}
 func ExampleFieldMaskFilter() {
 	// An update that only changes the name. The email is left empty, which
 	// breaks its rule, but isn't part of the update.
@@ -98,6 +141,7 @@ func ExampleFieldMaskFilter() {
 	// email: value is empty, which is not a valid email address
 }
 
+// This example validates the CreateUserRequest of the package example.
 func ExampleViolation() {
 	req := &examplepbv1.CreateUserRequest{Name: "ada", Email: "ada@"}
 	var violations []provet.Violation
@@ -135,6 +179,19 @@ func ExampleViolation() {
 	// name: is already taken
 }
 
+// This example validates a SetHandleRequest, whose rule calls a function
+// the Validator must provide:
+//
+//	message SetHandleRequest {
+//	    string handle = 1 [
+//	        (buf.validate.field).string.pattern = "^[a-z][a-z0-9_]{2,15}$",
+//	        (provet.v1.field).expr = {
+//	            id: "handle.reserved"
+//	            message: "is reserved"
+//	            expression: "!isReserved(this)"
+//	        }
+//	    ];
+//	}
 func ExampleWithFunction() {
 	reserved := map[string]bool{"admin": true, "support": true}
 	v, err := provet.New(
@@ -157,6 +214,7 @@ func ExampleWithFunction() {
 	// admin: provet: validation error: handle: is reserved
 }
 
+// This example validates the CreateUserRequest of the package example.
 func ExampleWithMaxViolations() {
 	// Report at most two violations per Validate call.
 	v, err := provet.New(provet.WithMaxViolations(2))

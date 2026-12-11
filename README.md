@@ -1,9 +1,9 @@
 Provet
 ===
 
-provet (pronounced "prove it") validates Protobuf messages in Go against the rules you declare with [Protovalidate](https://protovalidate.com)'s `buf.validate` options, without CEL.
+Provet (pronounced "prove it") validates Protobuf messages in Go against the rules you declare with [Protovalidate](https://protovalidate.com)'s `buf.validate` options, without CEL.
 
-Standard rules such as `min_len`, `email`, `required` and `unique` are implemented in Go and report the same rule IDs, field paths, rule paths and messages as Protovalidate. Custom rules are written in [Expr](https://expr-lang.org) instead of CEL, and declared with provet's own `provet.v1` options. provet compiles the rules of each message type once, the first time it sees the type or up front at startup, and reuses them for every call after.
+Standard rules such as `min_len`, `email`, `required` and `unique` are implemented in Go and report the same rule IDs, field paths, rule paths and messages as Protovalidate. Custom rules are written in [Expr](https://expr-lang.org) instead of CEL, and declared with Provet's own `provet.v1` options. Provet compiles the rules of each message type once, the first time it sees the type or up front at startup, and reuses them for every call after.
 
 Provet was created and is maintained by Chris Molozian ([@novabyte](https://github.com/novabyte)) and contributors.
 
@@ -15,14 +15,14 @@ Provet was created and is maintained by Chris Molozian ([@novabyte](https://gith
 * **Safe on unset fields** - A rule that reads an unset field without checking for it first is rejected, so leaving a field unset can't make a rule fail at run time.
 * **Error details** - Violations convert to `buf.validate` messages to send as Connect or gRPC error details.
 * **Partial updates** - Validate only the fields a `google.protobuf.FieldMask` names.
-* **Cancellation** - Validation stops when the context is done, even inside long-running custom rules.
+* **Cancellation** - Validation stops when the context is done, also inside the predicates of long-running custom rules.
 * **Low overhead** - Compiled rules are cached without locks, and standard rules allocate nothing on valid scalar fields.
 
 Have a look at the [package documentation](https://pkg.go.dev/github.com/novabyte/provet) for the full reference, and at [`example_test.go`](example_test.go) for runnable examples.
 
 ## Getting Started
 
-Provet supports the Go release named in its `go.mod` and later ones.
+Provet requires Go 1.26 or later.
 
 1. Add Provet to your module.
 
@@ -30,11 +30,11 @@ Provet supports the Go release named in its `go.mod` and later ones.
    go get github.com/novabyte/provet
    ```
 
-   provet requires Go 1.26 or later. It implements the `buf.validate` schema at BSR commit `474a40234d2e` (`buf.build/bufbuild/protovalidate`), checked with the Protovalidate v1.2.0 conformance suite. Custom rules assume a 64-bit platform: on 32-bit ones, 64-bit integer fields wrap when converted for Expr.
+   Provet implements the `buf.validate` schema at BSR commit `474a40234d2e` (`buf.build/bufbuild/protovalidate`), checked with the Protovalidate v1.2.0 conformance suite. Custom rules assume a 64-bit platform: on 32-bit ones, 64-bit integer fields wrap when converted for Expr.
 
    __Note:__ The `provet.v1` options use provisional extension numbers (51159 and 51160, from the private range).
 
-2. Add Protovalidate and provet to the deps of your `buf.yaml`, then run `buf dep update`:
+2. Add Protovalidate and Provet to the deps of your `buf.yaml`, then run `buf dep update`:
 
    ```yaml
    deps:
@@ -125,7 +125,7 @@ A `Validator` is safe for concurrent use. It compiles the rules of each message 
 * `WithFunction` - Add your own functions to custom rules.
 * `WithMaxRuleIterations` - Cap how many predicate iterations one evaluation of a custom rule may run.
 * `WithStrictTime` - Report Timestamps and Durations that are out of range or not normalized as violations, instead of normalizing them.
-* `WithAllowUnknownRules` - Ignore rules provet can't resolve, such as those of a newer Protovalidate, instead of failing.
+* `WithAllowUnknownRules` - Skip rules Provet can't resolve, such as those of a newer Protovalidate or predefined rules missing from the extension type resolver, instead of failing compilation. CEL rules always fail.
 
 `WithMaxViolations`, `WithFailFast` and `WithNowFunc` work on `New` as defaults or on `Validate` for one call, and `Validate` also takes `WithFilter`. The package doc describes each option.
 
@@ -133,13 +133,14 @@ A `Validator` is safe for concurrent use. It compiles the rules of each message 
 
 Each CEL field of Protovalidate has a `provet.v1` counterpart, so to port a rule you move it to the new option and rewrite its expression in Expr:
 
-| Protovalidate (CEL) | provet (Expr) |
+| Protovalidate (CEL) | Provet (Expr) |
 |---------------------|---------------|
 | `(buf.validate.field).cel` | `(provet.v1.field).expr` |
 | `(buf.validate.field).cel_expression` | `(provet.v1.field).expression` |
 | `(buf.validate.field).repeated.items.cel` | `(provet.v1.field).items.expr` |
 | `(buf.validate.field).map.keys.cel` / `.map.values.cel` | `(provet.v1.field).keys.expr` / `.values.expr` |
 | `(buf.validate.message).cel` | `(provet.v1.message).expr` |
+| `(buf.validate.message).cel_expression` | `(provet.v1.message).expression` |
 | `(buf.validate.predefined).cel` | `(provet.v1.predefined).expr` |
 
 Rules that still use the CEL fields are a compilation error, so none is skipped silently. Every rule needs an `id`, unique among the rules of its field (including its items, keys and values) or message.
@@ -160,7 +161,7 @@ Expressions are type checked against the message schema when they compile: unkno
 
 ### Unset Fields
 
-Unlike CEL, provet reads an unset field with presence as `nil`, and it rejects an expression that uses such a field before checking that it's set. Write `this.limit == nil || this.limit > 0`, not `this.limit > 0`. This way a message that leaves a field unset can't make a rule fail at run time.
+Unlike CEL, Provet reads an unset field with presence as `nil`, and it rejects an expression that uses such a field before checking that it's set. Write `this.limit == nil || this.limit > 0`, not `this.limit > 0`. This way a message that leaves a field unset can't make a rule fail at run time.
 
 ### Errors
 
@@ -205,7 +206,7 @@ filter := provet.FieldMaskFilter(req.GetUpdateMask().GetPaths()...)
 err := v.Validate(ctx, req.GetUser(), provet.WithFilter(filter))
 ```
 
-Mask paths are relative to the validated message, here the user. The filter checks the fields the paths name, everything nested in them and the fields on the way to them. Message and oneof rules only run for messages a path covers entirely, and the rules of the validated message itself don't run.
+Mask paths are relative to the validated message, here the user. The filter checks the fields the paths name, everything nested in them and the fields on the way to them. Message rules only run for messages a path covers entirely, so those of the validated message itself don't run. A oneof's `required` rule also runs when a path names one of the oneof's fields.
 
 An empty mask, or one with the path `*`, checks everything, including the validated message's own rules: [AIP-134](https://google.aip.dev/134) reads both as a full update. `WithFilter` also takes your own `Filter` or `FilterFunc`.
 
@@ -279,35 +280,36 @@ Install it with `grpc.ChainUnaryInterceptor(UnaryValidateInterceptor(v))`. For s
 
 ### Why Expr?
 
-Protovalidate writes its rules in CEL, and running CEL in Go means taking on cel-go and its dependencies. Provet implements the standard rules directly in Go instead, and runs custom rules with Expr, which has no dependencies of its own. That keeps provet's `go.mod` down to protobuf-go, the generated `buf.validate` types, and Expr.
+Protovalidate writes its rules in CEL, and running CEL in Go means taking on cel-go and its dependencies. Provet implements the standard rules directly in Go instead, and runs custom rules with Expr, which has no dependencies of its own. That keeps Provet's `go.mod` down to protobuf-go, the generated `buf.validate` types, and Expr.
 
-Custom rules written for Provet aren't portable: other Protovalidate implementations ignore the `provet.v1` options, and Protovalidate tooling such as `buf lint` doesn't check them. Expr also reads some things differently from CEL, such as unset fields and integer division, so rules ported from CEL need a careful look. The package doc has a table of common CEL idioms with their Expr equivalents to help.
+Custom rules written for Provet aren't portable: other Protovalidate implementations ignore the `provet.v1` options, and Protovalidate tooling such as `buf lint` doesn't check them. Expr also reads some things differently from CEL, such as unset fields and integer division, so rules ported from CEL need a careful look.
 
 ## Versioning
 
-Provet's first releases are v0.9.x, so it can run in production before its API and protocol are frozen at v1.0.0. Until then, a release may change the API, and as Go allows for v0 modules.
+Provet's first releases are v0.9.x, so it can run in production before its API is frozen at v1.0.0. Until then, a minor release may change the API or the `provet.v1` options, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change.
 
 ## Contribute
-
-The codebase requires Go 1.26 or later, [Task](https://taskfile.dev) and
-[Buf](https://buf.build). Run the tasks from the repository root:
 
 Bug reports and pull requests are welcome on GitHub. If you'd like to add a feature, please open an issue first to discuss it.
 
 The codebase requires Go 1.26 or later, [Task](https://taskfile.dev) and [Buf](https://buf.build). Run the tasks from the repository root:
 
 ```sh
-task ci      # format check, dependency check, vet, staticcheck, vulnerability check, build, race tests
-task bench   # encoding, encryption, replay window, gossip queue, merge and member table benchmarks
-task docs    # browse the package documentation and examples locally
+task test         # run the tests of both modules
+task conformance  # run the Protovalidate conformance suite
+task lint         # buf lint and staticcheck
+task fuzz         # fuzz each target for FUZZTIME (default 30s)
+task coverage     # coverage of the tests and conformance suite combined
+task generate     # regenerate the Go code of the protos (needs the BSR)
+task vulncheck    # check both modules for known vulnerabilities
 ```
 
-`internal/conformance` is maintained as a separate Go module, so the suite's dependencies (Buf's protovalidate, cel-go, the conformance tool) and the development tools (staticcheck, govulncheck) never reach provet's `go.mod`.
+`internal/conformance` is maintained as a separate Go module, so the suite's dependencies (Buf's protovalidate, cel-go, the conformance tool) and the development tools (staticcheck, govulncheck) never reach Provet's `go.mod`.
 
 ### Special Thanks
 
-A huge thank you to the team at Buf for Protovalidate and its conformance suite, which provet is tested against, and to the authors of [Expr](https://expr-lang.org).
+A huge thank you to the team at Buf for Protovalidate and its conformance suite, which Provet is tested against, and to the authors of [Expr](https://expr-lang.org).
 
 ## License
 
-This project is licensed under the [Apache-2 License](LICENSE).
+This project is licensed under the [Apache License 2.0](LICENSE).

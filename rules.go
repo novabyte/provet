@@ -80,6 +80,8 @@ type ruleCtx struct {
 	// used lists the rules compiled so far; any other rule that is set is
 	// unsupported.
 	used []protoreflect.Name
+	// allowUnknown skips unsupported rules; see WithAllowUnknownRules.
+	allowUnknown bool
 }
 
 func (c *ruleCtx) ruleField(name protoreflect.Name) protoreflect.FieldDescriptor {
@@ -155,9 +157,10 @@ func (c *ruleCtx) compile() ([]valueRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Rules this implementation doesn't know must fail loudly, not be skipped.
+	// Rules this implementation doesn't know must fail loudly, not be skipped,
+	// unless WithAllowUnknownRules is set.
 	for fd := range c.msg.Range {
-		if !fd.IsExtension() && fd.Name() != "example" && !slices.Contains(c.used, fd.Name()) {
+		if !c.allowUnknown && !fd.IsExtension() && fd.Name() != "example" && !slices.Contains(c.used, fd.Name()) {
 			return nil, compileErr(c.field, "", "unsupported rule %s", fd.FullName())
 		}
 	}
@@ -503,7 +506,9 @@ func compileString(c *ruleCtx) (valueRule, error) {
 	if wk == nil {
 		return r.orNil(), nil
 	}
-	c.take(wk.Name())
+	if _, ok := stringFormats[wk.Name()]; ok || wk.Name() == "well_known_regex" {
+		c.take(wk.Name())
+	}
 	if wk.Name() == "well_known_regex" {
 		addHeaderRegex(r, c)
 	} else if f, ok := stringFormats[wk.Name()]; ok && c.get(wk.Name()).Bool() {
@@ -596,8 +601,11 @@ func compileBytes(c *ruleCtx) (valueRule, error) {
 		r.add(c, "not_in", "must not be in list "+formatList(vals, raw), c.get("not_in"), func(_ *state, v []byte) bool { return !in(v) })
 	}
 	if wk := c.msg.WhichOneof(c.msg.Descriptor().Oneofs().ByName("well_known")); wk != nil {
-		c.take(wk.Name())
-		if f, ok := bytesFormats[wk.Name()]; ok && c.get(wk.Name()).Bool() {
+		f, ok := bytesFormats[wk.Name()]
+		if ok {
+			c.take(wk.Name())
+		}
+		if ok && c.get(wk.Name()).Bool() {
 			on := protoreflect.ValueOfBool(true)
 			r.addID(c, "bytes."+string(wk.Name())+"_empty", wk.Name(), f.empty, on, func(_ *state, v []byte) bool { return len(v) > 0 })
 			r.add(c, wk.Name(), f.msg, on, func(_ *state, v []byte) bool { return len(v) == 0 || slices.Contains(f.sizes, len(v)) })

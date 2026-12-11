@@ -31,8 +31,10 @@ type Validator struct {
 
 // New creates a Validator. It compiles the rules of the messages named by
 // WithMessages, WithMessageDescriptors and WithServices, and of those they
-// reference, and fails if any can't be built: with the *CompilationError if
-// there is one, or with all of them joined by errors.Join.
+// reference, and fails if any can't be built. It reports the first error of
+// each message type and of each field whose rules can't be built: the
+// *CompilationError if there is only one, otherwise the distinct ones joined
+// with errors.Join.
 func New(opts ...ValidatorOption) (*Validator, error) {
 	cfg := defaultValidatorConfig()
 	for _, opt := range opts {

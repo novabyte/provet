@@ -1788,6 +1788,7 @@ func ruleMessage(t testing.TB, expression, text string) *dynamicpb.Message {
 dependency: "provetpb/v1/provet.proto"
 dependency: "test/v1/test.proto"
 dependency: "google/protobuf/timestamp.proto"
+dependency: "google/protobuf/duration.proto"
 dependency: "google/protobuf/struct.proto"
 message_type {
   name: "Shape"
@@ -1807,6 +1808,9 @@ message_type {
   field { name: "vals" number: 13 type: TYPE_MESSAGE type_name: ".google.protobuf.Value" label: LABEL_REPEATED }
   field { name: "lv" number: 14 type: TYPE_MESSAGE type_name: ".google.protobuf.ListValue" }
   field { name: "leaves" number: 15 type: TYPE_MESSAGE type_name: ".test.v1.Leaf" label: LABEL_REPEATED }
+  field { name: "ats" number: 16 type: TYPE_MESSAGE type_name: ".google.protobuf.Timestamp" label: LABEL_REPEATED }
+  field { name: "waits" number: 17 type: TYPE_MESSAGE type_name: ".google.protobuf.Duration" label: LABEL_REPEATED }
+  field { name: "statuses" number: 18 type: TYPE_ENUM type_name: ".test.v1.Status" label: LABEL_REPEATED }
   nested_type { name: "NamedEntry" options { map_entry: true }
     field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_MESSAGE type_name: ".test.v1.Leaf" } }
   nested_type { name: "UmEntry" options { map_entry: true }

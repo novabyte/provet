@@ -156,10 +156,15 @@ func WithExtensionTypeResolver(r protoregistry.ExtensionTypeResolver) ValidatorO
 	return validatorOption(func(c *validatorConfig) { c.resolver = r })
 }
 
-// WithAllowUnknownRules ignores rules the Validator can't resolve, such as
-// predefined rule extensions missing from the extension type resolver or
-// rules from a newer Protovalidate, instead of failing with a
-// CompilationError.
+// WithAllowUnknownRules ignores rules the Validator can't resolve instead of
+// failing with a CompilationError: fields of rule options unknown to the
+// buf.validate and provet.v1 types it was built with, predefined rule
+// extensions missing from the extension type resolver, and standard rules
+// this version doesn't implement, such as those of a newer buf.validate
+// schema that another module of the build requires. Of a rule type it
+// doesn't implement, such as a new kind of FieldRules, only the predefined
+// rules set on it apply. Rules it implements still apply, rule types set on
+// a field of the wrong kind still fail, and CEL rules always fail.
 func WithAllowUnknownRules() ValidatorOption {
 	return validatorOption(func(c *validatorConfig) { c.allowUnknown = true })
 }

@@ -1,3 +1,6 @@
+# Copyright 2026 Chris Molozian, and Provet Authors.
+# SPDX-License-Identifier: Apache-2.0
+
 name: 'CI'
 
 on:
@@ -11,14 +14,23 @@ permissions:
 
 jobs:
     provet:
-        name: 'provet'
+        name: 'provet (Go ${{ matrix.go }})'
         runs-on: 'ubuntu-latest'
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   go: 'go.mod'
+                    go-version-file: 'go.mod'
+                -   go: 'stable'
+                    go-version: 'stable'
         steps:
         -   uses: 'actions/checkout@v6'
         -   uses: 'actions/setup-go@v6'
             with:
                 cache-dependency-path: '**/go.sum'
-                go-version-file: 'go.mod'
+                go-version: '${{ matrix.go-version }}'
+                go-version-file: '${{ matrix.go-version-file }}'
         -   name: 'Unit tests'
             run: 'go test -race ./...'
         -   name: 'Conformance runner tests'

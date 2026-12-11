@@ -34,9 +34,12 @@ func (f FilterFunc) ShouldValidate(path Path, desc protoreflect.Descriptor) bool
 // FieldMaskFilter returns a Filter for partial updates, given the paths of a
 // google.protobuf.FieldMask such as "user.address.city". It checks the
 // fields the paths name, everything nested in them and the fields on the way
-// to them. Message and oneof rules only run for messages a path covers
-// entirely, because the rest of a partially updated message isn't part of
-// the request; the rules of the validated message itself don't run.
+// to them. Message rules, (buf.validate.message).oneof included, only run
+// for messages a path covers entirely, because the rest of a partially
+// updated message isn't part of the request: those of the validated message
+// itself don't run. The rules of a oneof, (buf.validate.oneof).required,
+// run for those messages too, and also when a path names one of the
+// oneof's fields.
 //
 // As in AIP-134, a mask with no paths, or with the path "*", updates the
 // whole message: everything is checked then, as without a filter.

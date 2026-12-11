@@ -439,6 +439,50 @@ func TestUniq(t *testing.T) {
 	}
 }
 
+// TestUnique checks that unique compares ints, uints, floats, strings, bytes
+// and bools, rejects items of other types known when the rule compiles, and
+// fails when it runs on items of other types only known then.
+func TestUnique(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		expression, text string
+		want             bool
+	}{
+		{"unique([1, 2, 3]) && !unique([1, 2, 1]) && unique([])", ``, true},
+		{"unique(this.tags)", `tags: ['a', 'b']`, true},
+		{"unique(this.tags)", `tags: ['a', 'a']`, false},
+		{"unique(this.u64s)", `u64s: [1, 2]`, true},
+		{"unique(this.u64s)", `u64s: [2, 2]`, false},
+		{"unique(this.statuses)", `statuses: [STATUS_UNSPECIFIED, STATUS_ACTIVE]`, true},
+		{"unique(this.statuses)", `statuses: [STATUS_ACTIVE, STATUS_ACTIVE]`, false},
+		{"unique([1.5, 2.5]) && !unique([1.5, 1.5])", ``, true},
+		{"unique([true, false]) && !unique([true, true])", ``, true},
+		{"unique([b'a', b'b']) && !unique([b'a', b'a'])", ``, true},
+		{"unique(map(this.vals, # ?? 0))", `vals { number_value: 1 } vals { string_value: "a" }`, true},
+		{"unique(map(this.vals, # ?? 0))", `vals { number_value: 1 } vals { number_value: 1 }`, false},
+	} {
+		if got := ruleCheck(t, tt.expression, tt.text); got != tt.want {
+			t.Errorf("%s on %q: got %v, want %v", tt.expression, tt.text, got, tt.want)
+		}
+	}
+	for expression, want := range map[string]string{
+		"unique(this.ats)":            "the items of this.ats are timestamps, which unique can't compare; it takes ints, uints, floats, strings, bytes and bools",
+		"unique(this.waits)":          "the items of this.waits are durations, which unique can't compare",
+		"unique(this.leaves)":         "the items of this.leaves are maps or messages, which unique can't compare",
+		"unique([[1], [2]])":          "are lists, which unique can't compare",
+		"unique([{'a': 1}])":          "are maps or messages, which unique can't compare",
+		"unique([1, duration('1s')])": "are durations, which unique can't compare",
+	} {
+		if got := compileErrText(t, expression); !strings.Contains(got, want) {
+			t.Errorf("%s: got %q, want it to contain %q", expression, got, want)
+		}
+	}
+	err := ruleResult(t, "unique(map(this.vals, # ?? 0))", `vals { number_value: 1 } vals { list_value {} }`)
+	if rerr, ok := errors.AsType[*provet.RuntimeError](err); !ok || !strings.Contains(rerr.Err.Error(), "unique can't compare items of type []interface {}") {
+		t.Errorf("unique over a list Value: got %v, want a RuntimeError", err)
+	}
+}
+
 // TestSortByUnsigned checks that sortBy rejects keys that can be unsigned,
 // which Expr orders as ints, and that int() of them works below 2^63.
 func TestSortByUnsigned(t *testing.T) {

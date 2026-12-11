@@ -124,7 +124,7 @@ func uniqueValues(list []any) (bool, error) {
 			}
 		case string, int, float64, bool:
 		default:
-			return false, fmt.Errorf("unique: unsupported item type %T", v)
+			return false, fmt.Errorf("unique can't compare items of type %T; it takes ints, uints, floats, strings, bytes and bools", v)
 		}
 		if _, ok := seen[v]; ok {
 			return false, nil

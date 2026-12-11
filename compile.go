@@ -94,6 +94,20 @@ var wellKnown = map[protoreflect.FullName]wellKnownType{
 	"google.protobuf.BytesValue":  {rules: "bytes", wrapper: true, converted: true},
 }
 
+// implementedRules names the FieldRules types this version implements.
+var implementedRules = func() map[protoreflect.Name]bool {
+	out := map[protoreflect.Name]bool{"map": true, "repeated": true}
+	for _, name := range scalarRules {
+		out[name] = true
+	}
+	for _, wk := range wellKnown {
+		if wk.rules != "" {
+			out[wk.rules] = true
+		}
+	}
+	return out
+}()
+
 // wellKnownDescs holds the generated descriptors of the well-known types in
 // wellKnown, which wellKnownShape compares messages of the same names with.
 var wellKnownDescs = func() map[protoreflect.FullName]protoreflect.MessageDescriptor {
@@ -421,9 +435,12 @@ func isFieldRule(fd protoreflect.FieldDescriptor) bool {
 }
 
 // checkKnown fails on rules this implementation doesn't know, so none is
-// skipped silently: fields that known rejects, and unknown fields unless
+// skipped silently: fields that known rejects and unknown fields, unless
 // WithAllowUnknownRules is set.
 func (s *session) checkKnown(rules protoreflect.Message, desc protoreflect.Descriptor, known func(protoreflect.FieldDescriptor) bool) error {
+	if s.v.cfg.allowUnknown {
+		return nil
+	}
 	var unsupported protoreflect.FieldDescriptor
 	for fd := range rules.Range {
 		if !known(fd) && (unsupported == nil || fd.Number() < unsupported.Number()) {
@@ -433,7 +450,7 @@ func (s *session) checkKnown(rules protoreflect.Message, desc protoreflect.Descr
 	if unsupported != nil {
 		return compileErr(desc, "", "unsupported rule %s", unsupported.FullName())
 	}
-	if len(rules.GetUnknown()) > 0 && !s.v.cfg.allowUnknown {
+	if len(rules.GetUnknown()) > 0 {
 		return compileErr(desc, "", "unknown rules in %s; see WithAllowUnknownRules", rules.Descriptor().FullName())
 	}
 	return nil
@@ -563,7 +580,7 @@ func (s *session) value(spec valueSpec) (valuePlan, error) {
 	}
 
 	if typ := rules.ProtoReflect().WhichOneof(fieldRulesType); typ != nil {
-		std, err := s.standard(spec, typ)
+		std, err := s.standard(spec, typ, rules.ProtoReflect().Get(typ).Message())
 		if err != nil {
 			return plan, err
 		}
@@ -649,31 +666,23 @@ func keyComparer(kind protoreflect.Kind) func(a, b mapEntry) int {
 }
 
 // standard compiles the type specific rules (string, int32, repeated, ...)
-// and any predefined rule extensions set on them.
-func (s *session) standard(spec valueSpec, typ protoreflect.FieldDescriptor) ([]valueRule, error) {
+// in typeRules, the rules of type typ, and any predefined rule extensions
+// set on them. With WithAllowUnknownRules, the rules of a type this version
+// doesn't implement are skipped, but not the predefined rules set on them.
+func (s *session) standard(spec valueSpec, typ protoreflect.FieldDescriptor, typeRules protoreflect.Message) ([]valueRule, error) {
 	fd := spec.fd
-	var expected protoreflect.Name
-	switch {
-	case fd.IsMap():
-		expected = "map"
-	case fd.IsList() && !spec.item:
-		expected = "repeated"
-	case fd.Message() != nil:
-		if expected = wellKnown[fd.Message().FullName()].rules; expected == "" {
-			return nil, compileErr(fd, "", "mismatched message rules, %q is not a valid rule for this field", typ.FullName())
+	skip := s.v.cfg.allowUnknown && !implementedRules[typ.Name()]
+	if !skip {
+		if err := checkRuleType(spec, typ); err != nil {
+			return nil, err
 		}
-	default:
-		expected = scalarRules[fd.Kind()]
-	}
-	if typ.Name() != expected {
-		return nil, compileErr(fd, "", "expected rule %q, got %q", fieldRulesDesc.Fields().ByName(expected).FullName(), typ.FullName())
 	}
 
 	valueFd := fd
 	if fd.Message() != nil && wellKnown[fd.Message().FullName()].wrapper {
 		valueFd = fd.Message().Fields().ByName("value")
 	}
-	msg, err := reparseRules(spec.rules.ProtoReflect().Get(typ).Message(), s.v.cfg.resolver)
+	msg, err := reparseRules(typeRules, s.v.cfg.resolver)
 	if err != nil {
 		return nil, compileErr(fd, "", "failed to parse %s rules: %w", typ.Name(), err)
 	}
@@ -681,16 +690,19 @@ func (s *session) standard(spec valueSpec, typ protoreflect.FieldDescriptor) ([]
 		return nil, compileErr(fd, "", "unknown rules in %s; see WithAllowUnknownRules", msg.Descriptor().FullName())
 	}
 	c := &ruleCtx{
-		fd:       valueFd,
-		field:    fd,
-		item:     spec.item && valueFd == fd,
-		prefix:   append(slices.Clip(spec.rulePath), FieldElement(typ)),
-		typeName: string(typ.Name()),
-		msg:      msg,
+		fd:           valueFd,
+		field:        fd,
+		item:         spec.item && valueFd == fd,
+		prefix:       append(slices.Clip(spec.rulePath), FieldElement(typ)),
+		typeName:     string(typ.Name()),
+		msg:          msg,
+		allowUnknown: s.v.cfg.allowUnknown,
 	}
-	out, err := c.compile()
-	if err != nil {
-		return nil, err
+	var out []valueRule
+	if !skip {
+		if out, err = c.compile(); err != nil {
+			return nil, err
+		}
 	}
 	predefined, err := s.predefined(c)
 	if err != nil {
@@ -701,6 +713,29 @@ func (s *session) standard(spec valueSpec, typ protoreflect.FieldDescriptor) ([]
 		return []valueRule{&wrapped{inner: valueFd, rules: out}}, nil
 	}
 	return out, nil
+}
+
+// checkRuleType fails if rules of type typ don't apply to the values of
+// spec.
+func checkRuleType(spec valueSpec, typ protoreflect.FieldDescriptor) error {
+	fd := spec.fd
+	var expected protoreflect.Name
+	switch {
+	case fd.IsMap():
+		expected = "map"
+	case fd.IsList() && !spec.item:
+		expected = "repeated"
+	case fd.Message() != nil:
+		if expected = wellKnown[fd.Message().FullName()].rules; expected == "" {
+			return compileErr(fd, "", "mismatched message rules, %q is not a valid rule for this field", typ.FullName())
+		}
+	default:
+		expected = scalarRules[fd.Kind()]
+	}
+	if typ.Name() != expected {
+		return compileErr(fd, "", "expected rule %q, got %q", fieldRulesDesc.Fields().ByName(expected).FullName(), typ.FullName())
+	}
+	return nil
 }
 
 // predefined compiles the expressions of rule extensions set in c.msg.
