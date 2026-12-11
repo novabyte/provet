@@ -1,0 +1,176 @@
+name: 'CI'
+
+on:
+    pull_request:
+    push:
+        branches:
+        - 'main'
+
+permissions:
+    contents: 'read'
+
+jobs:
+    provet:
+        name: 'provet'
+        runs-on: 'ubuntu-latest'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version-file: 'go.mod'
+        -   name: 'Unit tests'
+            run: 'go test -race ./...'
+        -   name: 'Conformance runner tests'
+            run: 'go test ./...'
+            working-directory: 'internal/conformance'
+        -   name: 'Conformance suite'
+            run: |
+                go build -o "$RUNNER_TEMP/provet-conformance" .
+                go tool protovalidate-conformance --strict_message --strict_error \
+                    --expected_failures=expected_failures.yaml "$RUNNER_TEMP/provet-conformance"
+            working-directory: 'internal/conformance'
+
+    coverage:
+        name: 'coverage'
+        runs-on: 'ubuntu-latest'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version-file: 'go.mod'
+        -   name: 'Unit tests and conformance suite with coverage'
+            run: |
+                dir="$RUNNER_TEMP/coverage"
+                mkdir -p "$dir/unit" "$dir/conformance"
+                go test -cover -coverpkg=./... ./... -args -test.gocoverdir="$dir/unit"
+                cd internal/conformance
+                go build -cover -coverpkg=github.com/novabyte/provet/... -o "$dir/provet-conformance" .
+                GOCOVERDIR="$dir/conformance" go tool protovalidate-conformance --strict_message --strict_error \
+                    --expected_failures=expected_failures.yaml "$dir/provet-conformance"
+        -   name: 'Report coverage'
+            run: |
+                dir="$RUNNER_TEMP/coverage"
+                pkgs="$(go list ./... | paste -sd , -)"
+                go tool covdata textfmt -i="$dir/unit,$dir/conformance" -pkg="$pkgs" -o "$dir/all.out"
+                grep -v '\.pb\.go:' "$dir/all.out" > "$dir/coverage.out"
+                echo 'Least covered functions:'
+                go tool cover -func="$dir/coverage.out" | sort -k3 -n | awk 'NR <= 15'
+                total="$(go tool cover -func="$dir/coverage.out" | awk 'END { print $NF }')"
+                echo "provet statement coverage (unit tests and conformance suite): $total" | tee -a "$GITHUB_STEP_SUMMARY"
+
+    fuzz:
+        name: 'fuzz (${{ matrix.target }})'
+        runs-on: 'ubuntu-latest'
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   module: 'internal/conformance'
+                    target: 'FuzzDifferential'
+                -   module: '.'
+                    target: 'FuzzGuards'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version-file: 'go.mod'
+        -   name: 'Fuzz for 30s'
+            env:
+                FUZZ_TARGET: '${{ matrix.target }}'
+            run: |
+                if ! go test -list "^$FUZZ_TARGET\$" . | grep -x "$FUZZ_TARGET" > /dev/null; then
+                    echo "::error::fuzz target $FUZZ_TARGET not found in $PWD"
+                    exit 1
+                fi
+                go test -run '^$' -fuzz "^$FUZZ_TARGET\$" -fuzztime 30s .
+            working-directory: '${{ matrix.module }}'
+        -   name: 'Upload failing inputs'
+            if: 'failure()'
+            uses: 'actions/upload-artifact@v7'
+            with:
+                if-no-files-found: 'ignore'
+                name: 'fuzz-${{ matrix.target }}'
+                path: '${{ matrix.module }}/testdata/fuzz'
+
+    govulncheck:
+        name: 'govulncheck'
+        runs-on: 'ubuntu-latest'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'provet'
+            run: 'go tool -modfile=internal/conformance/go.mod govulncheck ./...'
+        -   name: 'Conformance runner'
+            run: 'go tool govulncheck ./...'
+            working-directory: 'internal/conformance'
+
+    staticcheck:
+        name: 'staticcheck (${{ matrix.module }})'
+        runs-on: 'ubuntu-latest'
+        strategy:
+            fail-fast: false
+            matrix:
+                module:
+                - '.'
+                - 'internal/conformance'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version-file: 'go.mod'
+        -   name: 'Run staticcheck'
+            run: 'go tool -modfile="$GITHUB_WORKSPACE/internal/conformance/go.mod" staticcheck ./...'
+            working-directory: '${{ matrix.module }}'
+
+    buf:
+        name: 'buf lint'
+        runs-on: 'ubuntu-latest'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'bufbuild/buf-action@v1'
+            with:
+                breaking: false
+                format: false
+                push: false
+
+    drift:
+        name: 'drift (gofmt, go mod tidy, buf generate)'
+        runs-on: 'ubuntu-latest'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version-file: 'go.mod'
+        -   uses: 'bufbuild/buf-action@v1'
+            with:
+                setup_only: true
+        -   name: 'Check formatting'
+            run: |
+                unformatted="$(gofmt -l .)"
+                if [ -n "$unformatted" ]; then
+                    echo "Run gofmt -w on:"
+                    echo "$unformatted"
+                    exit 1
+                fi
+        -   name: 'Check go.mod and go.sum (provet)'
+            run: 'go mod tidy -diff'
+        -   name: 'Check go.mod and go.sum (conformance)'
+            run: 'go mod tidy -diff'
+            working-directory: 'internal/conformance'
+        -   name: 'Check generated code'
+            run: |
+                buf generate
+                if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+                    echo "Generated code is out of date; run task generate:"
+                    git status --porcelain --untracked-files=all
+                    git diff
+                    exit 1
+                fi

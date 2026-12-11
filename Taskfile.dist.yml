@@ -1,0 +1,81 @@
+# Copyright 2026 Chris Molozian, and Provet Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+version: '3'
+
+tasks:
+    default:
+        cmds:
+        - '{{ .TASK_EXE }} --list'
+        desc: 'List all available tasks.'
+        silent: true
+
+    generate:
+        cmds:
+        - buf generate
+        desc: 'Generate the Go code for the Protobuf definitions.'
+        generates:
+        - 'provetpb/**/*.pb.go'
+        - 'internal/examplepb/**/*.pb.go'
+        preconditions:
+        -   sh: 'buf --version'
+            msg: 'Buf build tool must be installed, and on the system path.'
+        sources:
+        - 'buf.yaml'
+        - 'buf.lock'
+        - 'buf.gen.yaml'
+        - 'provetpb/**/*.proto'
+        - 'internal/exampleproto/**/*.proto'
+
+    lint:
+        cmds:
+        - buf lint
+        - go tool -modfile=internal/conformance/go.mod staticcheck ./...
+        - cd internal/conformance && go tool staticcheck ./...
+        desc: 'Lint the protos (buf lint) and both Go modules (staticcheck).'
+
+    test:
+        cmds:
+        - go test -race ./...
+        - cd internal/conformance && go test ./...
+        desc: 'Run the Go tests (provet, and the CEL translation and fuzz seeds of its conformance runner).'
+
+    conformance:
+        cmds:
+        - |
+            cd internal/conformance
+            bin="$(mktemp -d)/provet-conformance"
+            go build -o "$bin" .
+            go tool protovalidate-conformance --strict_message --strict_error --expected_failures=expected_failures.yaml "$bin"
+        desc: 'Run provet against the Protovalidate conformance suite.'
+
+    coverage:
+        cmds:
+        - |
+            set -e
+            dir="$(mktemp -d)"
+            mkdir "$dir/unit" "$dir/conformance"
+            go test -cover -coverpkg=./... ./... -args -test.gocoverdir="$dir/unit"
+            cd internal/conformance
+            go build -cover -coverpkg=github.com/novabyte/provet/... -o "$dir/provet-conformance" .
+            GOCOVERDIR="$dir/conformance" go tool protovalidate-conformance --strict_message --strict_error --expected_failures=expected_failures.yaml "$dir/provet-conformance"
+            cd ../..
+            go tool covdata textfmt -i="$dir/unit,$dir/conformance" -pkg="$(go list ./... | paste -sd , -)" -o "$dir/all.out"
+            grep -v '\.pb\.go:' "$dir/all.out" > "$dir/coverage.out"
+            echo 'Least covered functions:'
+            go tool cover -func="$dir/coverage.out" | sort -k3 -n | head -n 15
+            go tool cover -func="$dir/coverage.out" | tail -n 1
+            echo "Profile: $dir/coverage.out (go tool cover -html=$dir/coverage.out)"
+        desc: 'Measure statement coverage from the unit tests and the conformance suite combined.'
+
+    fuzz:
+        cmds:
+        - cd internal/conformance && go test -run '^$' -fuzz '^FuzzDifferential$' -fuzztime {{ .FUZZTIME | default "30s" }} .
+        - go test -run '^$' -fuzz '^FuzzGuards$' -fuzztime {{ .FUZZTIME | default "30s" }} .
+        desc: 'Fuzz each fuzz target for FUZZTIME (default 30s), i.e. task fuzz FUZZTIME=10m.'
+
+    vulncheck:
+        cmds:
+        - go tool -modfile=internal/conformance/go.mod govulncheck ./...
+        - cd internal/conformance && go tool govulncheck ./...
+        desc: 'Check provet and its conformance runner for known vulnerabilities (govulncheck).'

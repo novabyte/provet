@@ -1,0 +1,8 @@
+# Copyright 2026 Chris Molozian, and Provet Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+version: v2
+plugins:
+-   local: [ go, tool, protoc-gen-go ]
+    out: .
+    opt: module=github.com/novabyte/provet

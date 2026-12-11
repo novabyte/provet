@@ -1,0 +1,61 @@
+name: 'Scheduled'
+
+on:
+    schedule:
+    -   cron: '23 3 * * *'
+    workflow_dispatch:
+
+permissions:
+    contents: 'read'
+
+jobs:
+    fuzz:
+        name: 'fuzz (${{ matrix.target }})'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 45
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                -   module: 'internal/conformance'
+                    target: 'FuzzDifferential'
+                -   module: '.'
+                    target: 'FuzzGuards'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version-file: 'go.mod'
+        -   name: 'Fuzz for 20m'
+            env:
+                FUZZ_TARGET: '${{ matrix.target }}'
+            run: |
+                if ! go test -list "^$FUZZ_TARGET\$" . | grep -x "$FUZZ_TARGET" > /dev/null; then
+                    echo "::error::fuzz target $FUZZ_TARGET not found in $PWD"
+                    exit 1
+                fi
+                go test -run '^$' -fuzz "^$FUZZ_TARGET\$" -fuzztime 20m .
+            working-directory: '${{ matrix.module }}'
+        -   name: 'Upload failing inputs'
+            if: 'failure()'
+            uses: 'actions/upload-artifact@v7'
+            with:
+                if-no-files-found: 'ignore'
+                name: 'fuzz-${{ matrix.target }}'
+                path: '${{ matrix.module }}/testdata/fuzz'
+
+    govulncheck:
+        name: 'govulncheck'
+        runs-on: 'ubuntu-latest'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'provet'
+            run: 'go tool -modfile=internal/conformance/go.mod govulncheck ./...'
+        -   name: 'Conformance runner'
+            run: 'go tool govulncheck ./...'
+            working-directory: 'internal/conformance'

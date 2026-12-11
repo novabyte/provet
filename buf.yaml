@@ -1,0 +1,18 @@
+# Copyright 2026 Chris Molozian, and Provet Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+version: v2
+deps:
+- buf.build/bufbuild/protovalidate:474a40234d2e4b0b8fb926d19160f307
+lint:
+    use:
+    - STANDARD
+    ignore_only:
+        PACKAGE_DIRECTORY_MATCH:
+        - provetpb/v1/provet.proto
+modules:
+-   path: .
+    name: buf.build/novabyte/provet
+    includes:
+    - provetpb
+-   path: internal/exampleproto

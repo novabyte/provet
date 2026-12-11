@@ -1,0 +1,79 @@
+// Copyright 2026 Chris Molozian, and Provet Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+// Rules written in Expr (https://expr-lang.org) for provet, the Go validator
+// for buf.validate (Protovalidate) rules. They take the place of
+// Protovalidate's CEL rules: provet rejects `cel` and `cel_expression` in
+// buf.validate.field and buf.validate.message, and `cel` in
+// buf.validate.predefined. Standard buf.validate rules are unaffected.
+package provet.v1;
+
+import "google/protobuf/descriptor.proto";
+
+option go_package = "github.com/novabyte/provet/provetpb/v1;provetpbv1";
+
+// The extension numbers are in the private range (50000-99999) until provet
+// registers numbers in the Protobuf global extension registry.
+extend google.protobuf.FieldOptions {
+    // Expression rules of a field, its list items or its map entries.
+    FieldRules field = 51159;
+    // Expression rules of a predefined rule: an extension of a buf.validate
+    // rules message such as buf.validate.StringRules. Setting the extension
+    // on a field applies these rules to it.
+    PredefinedRules predefined = 51160;
+}
+
+extend google.protobuf.MessageOptions {
+    // Expression rules of a message.
+    MessageRules message = 51159;
+}
+
+// One Expr expression. It must return a bool (false is a violation) or a
+// string (non-empty is a violation, with the string as its message).
+message Rule {
+    // Identifies the rule; reported as the violation's rule_id. It is
+    // required, and must be unique among the rules of a field (including
+    // those of its items, keys and values) or of a message.
+    string id = 1;
+    // Violation message used when the expression returns false.
+    string message = 2;
+    // The Expr expression. `this` is the value being validated and `now` the
+    // time of validation.
+    string expression = 3;
+}
+
+// Expression rules of a field.
+message FieldRules {
+    // Rules for the field's value: the whole list or map for repeated and
+    // map fields.
+    repeated Rule expr = 1;
+    // Expressions that are their own rule ID, reported with a generic message.
+    repeated string expression = 2;
+    // Rules for each item of a repeated field. Setting them on any other
+    // field is a compilation error.
+    FieldRules items = 3;
+    // Rules for each key of a map field. Setting them on any other field is
+    // a compilation error.
+    FieldRules keys = 4;
+    // Rules for each value of a map field. Setting them on any other field
+    // is a compilation error.
+    FieldRules values = 5;
+}
+
+// Expression rules of a message, where `this` is the message.
+message MessageRules {
+    // Rules for the message.
+    repeated Rule expr = 1;
+    // Expressions that are their own rule ID, reported with a generic message.
+    repeated string expression = 2;
+}
+
+// Expression rules of a predefined rule. Besides `this`, expressions can read
+// `rule`, the value of the extension, and `rules`, the rules message (such as
+// buf.validate.StringRules) it is set on.
+message PredefinedRules {
+    // Rules applied to fields that set the extension.
+    repeated Rule expr = 1;
+}
