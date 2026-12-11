@@ -13,7 +13,7 @@ lint:
         - internal/examplepb/v1/example.proto
 modules:
 -   path: .
-    name: buf.build/novabyte/provet
+    name: buf.build/provet/provet
     includes:
     - provetpb
 -   path: .

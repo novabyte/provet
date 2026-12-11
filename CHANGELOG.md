@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- The README and package doc name the BSR module of the `provet.v1` options correctly, `buf.build/provet/provet`. Those of v0.9.0 name `buf.build/novabyte/provet`, which doesn't exist.
+
 ## [0.9.0] - 2026-12-11
 
 The first preview release, v0.9.0. It requires Go 1.26 or later, and custom rules assume a 64-bit platform.
@@ -20,7 +24,7 @@ The first preview release, v0.9.0. It requires Go 1.26 or later, and custom rule
   - IP addresses and prefixes follow `net/netip`. Provet rejects an IPv6 address whose last group ends in a single colon before a zone ID or prefix, such as `::1:%eth0` or `1::2:/64`. It accepts an IPv6 address that ends in an IPv4 address and has a zone ID, such as `::1.2.3.4%eth0`.
   - URIs follow RFC 3986. Provet rejects a `#` inside a fragment, as in `a:##`. It accepts IPv6 literals that end in an IPv4 address, such as `[::ffff:1.2.3.4]`, and IPvFuture literals with an uppercase `V`, such as `[V1.x]`.
   - Timestamps too far in the future for Go's `time.Time` compare correctly; Protovalidate's comparisons of them wrap around.
-- Custom rules are written in [Expr](https://expr-lang.org) and declared with the `provet.v1` options, published on the BSR as `buf.build/novabyte/provet`. Their extension numbers, 51159 and 51160, are provisional: registered numbers will replace them before v1.0.0.
+- Custom rules are written in [Expr](https://expr-lang.org) and declared with the `provet.v1` options, published on the BSR as `buf.build/provet/provet`. Their extension numbers, 51159 and 51160, are provisional: registered numbers will replace them before v1.0.0.
 - Rules are type checked when they compile. A rule that reads an unset field without checking for it first is rejected, so a message that leaves a field unset can't make a rule fail at run time.
 - `New` compiles rules up front and reports the first error of each message type and of each field whose rules can't be built: the `*CompilationError` if there is only one, or the distinct ones joined with `errors.Join`.
 - `FieldMaskFilter` validates only the fields an update mask names. A mask with no paths, or with the path `*`, validates everything, as in [AIP-134](https://google.aip.dev/134).

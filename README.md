@@ -39,7 +39,7 @@ Provet requires Go 1.26 or later.
    ```yaml
    deps:
      - buf.build/bufbuild/protovalidate
-     - buf.build/novabyte/provet
+     - buf.build/provet/provet
    ```
 
    Don't generate Go code for `provet.proto` itself. Its Go types come from this module (`provetpb/v1`), and a second copy registers the same file and extensions, which protobuf-go rejects at init. If you use buf's managed mode, disable `go_package` for both modules in `buf.gen.yaml`:
@@ -51,7 +51,7 @@ Provet requires Go 1.26 or later.
        - file_option: go_package
          module: buf.build/bufbuild/protovalidate
        - file_option: go_package
-         module: buf.build/novabyte/provet
+         module: buf.build/provet/provet
    ```
 
 3. Declare rules in your schema. Standard rules use `buf.validate` as usual, and custom rules use the `provet.v1` options from [`provetpb/v1/provet.proto`](provetpb/v1/provet.proto):

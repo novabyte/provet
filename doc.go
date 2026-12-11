@@ -68,7 +68,7 @@
 //
 // Custom rules are written in Expr (https://expr-lang.org), not CEL, and
 // declared with the provet.v1 options from provetpb/v1/provet.proto (BSR
-// module buf.build/novabyte/provet; Go types in package provetpbv1,
+// module buf.build/provet/provet; Go types in package provetpbv1,
 // github.com/novabyte/provet/provetpb/v1) in place of Protovalidate's CEL
 // fields:
 //
@@ -101,7 +101,7 @@
 // options use provisional extension numbers, 51159 and 51160 from the
 // private range, until registered ones replace them before v1.0.0. Don't
 // generate Go code for provet.proto in your own builds (with buf's managed
-// mode, disable go_package for buf.build/novabyte/provet): its types come
+// mode, disable go_package for buf.build/provet/provet): its types come
 // from this module, and a second copy registers the same file and
 // extensions, which protobuf-go rejects at init. Every rule needs an id,
 // unique among the rules of its field (with those of its items, keys and
