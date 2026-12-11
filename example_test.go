@@ -15,7 +15,7 @@ import (
 )
 
 // The messages of these examples are declared in
-// internal/exampleproto/provet/example/v1/example.proto.
+// internal/examplepb/v1/example.proto.
 
 func Example() {
 	// Compile the rules up front, so a broken rule fails startup.

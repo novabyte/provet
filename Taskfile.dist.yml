@@ -25,7 +25,7 @@ tasks:
         - 'buf.lock'
         - 'buf.gen.yaml'
         - 'provetpb/**/*.proto'
-        - 'internal/exampleproto/**/*.proto'
+        - 'internal/examplepb/**/*.proto'
 
     lint:
         cmds:

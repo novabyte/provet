@@ -1,0 +1,120 @@
+// Copyright 2026 Chris Molozian, and Provet Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+// Messages used by provet's godoc examples. They show standard
+// buf.validate rules next to custom rules written in Expr, and are not
+// published.
+package provet.example.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/field_mask.proto";
+import "provetpb/v1/provet.proto";
+
+option go_package = "github.com/novabyte/provet/internal/examplepb/v1;examplepbv1";
+
+// A postal address.
+message Address {
+    // Street name and number.
+    string street = 1 [(buf.validate.field).string.max_len = 128];
+    // City name.
+    string city = 2 [(buf.validate.field).string = {
+        min_len: 1
+        max_len: 64
+    }];
+    // ISO 3166-1 alpha-2 country code, such as "NZ".
+    string country = 3 [(buf.validate.field).string.pattern = "^[A-Z]{2}$"];
+}
+
+// A user account.
+message User {
+    // Display name.
+    string name = 1 [(buf.validate.field).string = {
+        min_len: 2
+        max_len: 64
+    }];
+    // Email address.
+    string email = 2 [(buf.validate.field).string.email = true];
+    // Postal address, if known.
+    Address address = 3;
+}
+
+// Request to create a user.
+message CreateUserRequest {
+    // A message rule: `this` is the request. age is optional, so it reads as
+    // nil when unset and is only compared after a nil check.
+    option (provet.v1.message).expr = {
+        id: "create_user.marketing_age"
+        message: "marketing_opt_in requires an age of 16 or over"
+        expression: "!this.marketing_opt_in || (this.age != nil && this.age >= 16)"
+    };
+
+    // Display name, without leading or trailing spaces.
+    string name = 1 [
+        (buf.validate.field).string = {
+            min_len: 2
+            max_len: 64
+        },
+        (provet.v1.field).expr = {
+            id: "name.trimmed"
+            message: "must not start or end with whitespace"
+            expression: "this == trim(this)"
+        }
+    ];
+    // Email address.
+    string email = 2 [(buf.validate.field).string.email = true];
+    // Age in years, if given.
+    optional int32 age = 3 [(buf.validate.field).int32.gte = 0];
+    // Lowercase tags, each at most 16 characters, without duplicates.
+    repeated string tags = 4 [
+        (buf.validate.field).repeated = {
+            unique: true
+            items: {
+                string: {max_len: 16}
+            }
+        },
+        (provet.v1.field).items.expr = {
+            id: "tags.lowercase"
+            message: "must be lowercase"
+            expression: "this == lower(this)"
+        }
+    ];
+    // Free-form labels keyed by lowercase identifiers.
+    map<string, string> labels = 5 [(buf.validate.field).map = {
+        max_pairs: 16
+        keys: {
+            string: {pattern: "^[a-z][a-z0-9_]*$"}
+        }
+        values: {
+            string: {max_len: 64}
+        }
+    }];
+    // Postal address, if known.
+    Address address = 6;
+    // Whether the user agreed to receive marketing email.
+    bool marketing_opt_in = 7;
+}
+
+// Request to change some fields of a user.
+message UpdateUserRequest {
+    // The user, with the fields named by update_mask set to their new values.
+    User user = 1 [(buf.validate.field).required = true];
+    // The fields of user to change, such as "name" or "address.city".
+    google.protobuf.FieldMask update_mask = 2;
+}
+
+// Request to change a user's handle.
+message SetHandleRequest {
+    // The new handle. isReserved is not an Expr or provet builtin: Validators
+    // that check this message must be created with
+    // provet.WithFunction("isReserved", ...).
+    string handle = 1 [
+        (buf.validate.field).string.pattern = "^[a-z][a-z0-9_]{2,15}$",
+        (provet.v1.field).expr = {
+            id: "handle.reserved"
+            message: "is reserved"
+            expression: "!isReserved(this)"
+        }
+    ];
+}

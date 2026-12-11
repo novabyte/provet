@@ -10,9 +10,12 @@ lint:
     ignore_only:
         PACKAGE_DIRECTORY_MATCH:
         - provetpb/v1/provet.proto
+        - internal/examplepb/v1/example.proto
 modules:
 -   path: .
     name: buf.build/novabyte/provet
     includes:
     - provetpb
--   path: internal/exampleproto
+-   path: .
+    includes:
+    - internal/examplepb
