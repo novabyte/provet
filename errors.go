@@ -55,8 +55,11 @@ func (e *ValidationError) Is(target error) bool {
 
 // ToProto returns the violations as a buf.validate.Violations message, the
 // shape used for Connect and gRPC error details. Each call builds a new
-// message, which the caller owns.
+// message, which the caller owns. A nil ValidationError has no violations.
 func (e *ValidationError) ToProto() *validate.Violations {
+	if e == nil {
+		return validate.Violations_builder{}.Build()
+	}
 	out := make([]*validate.Violation, len(e.Violations))
 	for i := range e.Violations {
 		out[i] = e.Violations[i].ToProto()
@@ -80,7 +83,8 @@ type Violation struct {
 	// Message describes the violation for humans.
 	Message string
 	// Field is the path from the validated message to the value that broke
-	// the rule. It is empty for message rules.
+	// the rule. For message rules, it is the path to the message, which is
+	// empty for the rules of the validated message itself.
 	Field Path
 	// Rule is the path to the broken rule within the rules of the field,
 	// such as `string.min_len` or `[provet.v1.field].expr[0]`. It is empty
@@ -226,7 +230,8 @@ type RuntimeError struct {
 	// RuleID identifies the rule that failed.
 	RuleID string
 	// Field is the path from the validated message to the value the rule
-	// was checking. It is empty for message rules.
+	// was checking. For message rules, it is the path to the message, which
+	// is empty for the rules of the validated message itself.
 	Field Path
 	// Err describes the failure.
 	Err error

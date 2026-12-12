@@ -654,6 +654,9 @@ func uniqueFunc(kind protoreflect.Kind) func(protoreflect.List) bool {
 // compared pairwise, from a copy on the stack, so they don't allocate a set.
 func isUnique[T comparable](l protoreflect.List, get func(protoreflect.Value) T) bool {
 	n := l.Len()
+	if n < 2 {
+		return true
+	}
 	if n <= shortList {
 		var buf [shortList]T
 		vals := buf[:0]
@@ -680,6 +683,9 @@ func isUnique[T comparable](l protoreflect.List, get func(protoreflect.Value) T)
 // isUniqueBytes is isUnique for bytes.
 func isUniqueBytes(l protoreflect.List) bool {
 	n := l.Len()
+	if n < 2 {
+		return true
+	}
 	if n <= shortList {
 		var buf [shortList][]byte
 		vals := buf[:0]

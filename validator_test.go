@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -255,6 +256,10 @@ message_type { name: "CelMessage" options { [buf.validate.message] { cel { id: "
 message_type { name: "CelChild" field { name: "child" number: 1 type: TYPE_MESSAGE type_name: ".test.v1.CelMessage" } }
 message_type { name: "Calls" field { name: "names" number: 1 type: TYPE_STRING label: LABEL_REPEATED
   options { [provet.v1.field] { items { expr { id: "allowed" message: "not allowed" expression: "isAllowed(this)" } } } } } }
+message_type { name: "CallsTwice" field { name: "name" number: 1 type: TYPE_STRING
+  options { [provet.v1.field] { expr { id: "first" expression: "isAllowed(this)" } expr { id: "second" expression: "isAllowed(this + '2')" } } } } }
+message_type { name: "FieldItems" field { name: "leaves" number: 1 type: TYPE_MESSAGE type_name: ".test.v1.Leaf" label: LABEL_REPEATED
+  options { [provet.v1.field] { expression: "all(this, #.b >= 0)" } } } }
 message_type {
   name: "KeyOrder"
   field { name: "flags" number: 1 type: TYPE_MESSAGE type_name: ".test.v1.KeyOrder.FlagsEntry" label: LABEL_REPEATED
@@ -266,6 +271,21 @@ message_type {
   nested_type { name: "FlagsEntry" options { map_entry: true } field { name: "key" number: 1 type: TYPE_BOOL } field { name: "value" number: 2 type: TYPE_STRING } }
   nested_type { name: "IntsEntry" options { map_entry: true } field { name: "key" number: 1 type: TYPE_SINT64 } field { name: "value" number: 2 type: TYPE_STRING } }
   nested_type { name: "UintsEntry" options { map_entry: true } field { name: "key" number: 1 type: TYPE_FIXED32 } field { name: "value" number: 2 type: TYPE_STRING } }
+}
+message_type {
+  name: "MapChecks"
+  field { name: "outer" number: 1 type: TYPE_MESSAGE type_name: ".test.v1.MapChecks.OuterEntry" label: LABEL_REPEATED }
+  field { name: "nums" number: 2 type: TYPE_MESSAGE type_name: ".test.v1.MapChecks.NumsEntry" label: LABEL_REPEATED
+    options { [provet.v1.field] { values { expr { id: "overflow" expression: "this * 4 > 0" } } } } }
+  field { name: "calls" number: 3 type: TYPE_MESSAGE type_name: ".test.v1.MapChecks.CallsEntry" label: LABEL_REPEATED
+    options { [provet.v1.field] { values { expr { id: "allowed" message: "not allowed" expression: "isAllowed(this)" } } } } }
+  field { name: "nested_calls" number: 4 type: TYPE_MESSAGE type_name: ".test.v1.MapChecks.NestedCallsEntry" label: LABEL_REPEATED }
+  nested_type { name: "OuterEntry" options { map_entry: true }
+    field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_MESSAGE type_name: ".test.v1.KeyOrder" } }
+  nested_type { name: "NumsEntry" options { map_entry: true } field { name: "key" number: 1 type: TYPE_INT32 } field { name: "value" number: 2 type: TYPE_INT64 } }
+  nested_type { name: "CallsEntry" options { map_entry: true } field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_STRING } }
+  nested_type { name: "NestedCallsEntry" options { map_entry: true }
+    field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_MESSAGE type_name: ".test.v1.Calls" } }
 }
 message_type {
   name: "Arith"
@@ -347,6 +367,10 @@ message_type { name: "DuplicateShorthand" options { [provet.v1.message] { expr {
 message_type { name: "BadStringPattern" field { name: "s" number: 1 type: TYPE_STRING options { [buf.validate.field] { string { pattern: "(" } } } } }
 message_type { name: "BadBytesPattern" field { name: "b" number: 1 type: TYPE_BYTES options { [buf.validate.field] { bytes { pattern: "[" } } } } }
 message_type { name: "UniqueMessages" field { name: "leaves" number: 1 type: TYPE_MESSAGE type_name: ".test.v1.Leaf" label: LABEL_REPEATED
+  options { [buf.validate.field] { repeated { unique: true } } } } }
+message_type { name: "WrappedList" field { name: "counts" number: 1 type: TYPE_MESSAGE type_name: ".google.protobuf.Int32Value" label: LABEL_REPEATED
+  options { [buf.validate.field] { repeated { min_items: 1 max_items: 2 items { int32 { gt: 0 } } } } } } }
+message_type { name: "UniqueWrappers" field { name: "counts" number: 1 type: TYPE_MESSAGE type_name: ".google.protobuf.Int32Value" label: LABEL_REPEATED
   options { [buf.validate.field] { repeated { unique: true } } } } }
 message_type { name: "Magic" field { name: "data" number: 1 type: TYPE_BYTES options { [buf.validate.field] { bytes { const: "ab" } } } } }
 message_type {
@@ -721,6 +745,15 @@ func TestValidate(t *testing.T) {
 			`int32.gte scores["bb"] map.values.int32.gte: must be greater than or equal to 0`,
 			`int32.gte scores["cc"] map.values.int32.gte: must be greater than or equal to 0`,
 		}},
+		{"wrapped_list/empty", "WrappedList", ``, []string{
+			"repeated.min_items counts repeated.min_items: must contain at least 1 item(s)",
+		}},
+		{"wrapped_list/valid", "WrappedList", `counts { value: 1 } counts { value: 2 }`, nil},
+		{"wrapped_list/invalid", "WrappedList", `counts { value: 0 } counts { value: 1 } counts {}`, []string{
+			"repeated.max_items counts repeated.max_items: must contain no more than 2 item(s)",
+			"int32.gt counts[0] repeated.items.int32.gt: must be greater than 0",
+			"int32.gt counts[2] repeated.items.int32.gt: must be greater than 0",
+		}},
 		{"predefined/valid", "Predefined", `s: "abc"`, nil},
 		{"predefined/invalid", "Predefined", `s: "aBc"`, []string{
 			"string.lowercase s string.[test.v1.lowercase]: must be lowercase",
@@ -780,6 +813,7 @@ func TestErrors(t *testing.T) {
 		// Protovalidate fails at run time instead, and only on lists that
 		// aren't empty, as its CEL has no unique() for messages.
 		{"UniqueMessages", ``, true, "provet: compiling test.v1.UniqueMessages.leaves: ", "repeated.unique only supports scalar and enum items"},
+		{"UniqueWrappers", ``, true, "provet: compiling test.v1.UniqueWrappers.counts: ", "repeated.unique only supports scalar and enum items"},
 		{"Overflow", `n: 4611686018427387904`, false, `provet: rule "overflow" on n: `, "integer overflow"},
 		{"ItemOverflow", `nums: [1, 4611686018427387904]`, false, `provet: rule "overflow" on nums[1]: `, "integer overflow"},
 		{"MessageOverflow", `n: 4611686018427387904`, false, `provet: rule "message.overflow": `, "integer overflow"},
@@ -896,16 +930,28 @@ func TestOptions(t *testing.T) {
 
 	t.Run("strict_time", func(t *testing.T) {
 		v := newValidator(t, provet.WithStrictTime())
-		msg := message(t, "Times", `at { seconds: 10 nanos: 2000000000 } wait { seconds: 1 nanos: -1 } plain { nanos: -1 } waits { seconds: 315576000001 } waits { seconds: 1 }`)
+		msg := message(t, "Times", `at { seconds: 10 nanos: 2000000000 } wait { seconds: 1 nanos: -1 } limit { seconds: 7200 nanos: -1 }
+			plain { nanos: -1 } waits { seconds: 315576000001 } waits { seconds: 1 }`)
+		// Malformed values aren't checked against the rules of the field,
+		// standard or custom: at is 12s and limit 2h once normalized.
 		want := []string{
 			"timestamp.valid at : must be a valid timestamp",
-			"timestamp.lt at timestamp.lt: must be less than 1970-01-01T00:00:11Z",
 			"duration.valid wait : must be a valid duration",
+			"duration.valid limit : must be a valid duration",
 			"timestamp.valid plain : must be a valid timestamp",
 			"duration.valid waits[0] : must be a valid duration",
 		}
 		if got := summary(t, v.Validate(t.Context(), msg)); strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Errorf("got %q\nwant %q", got, want)
+		}
+		msg = message(t, "Times", `at { seconds: 12 } wait { nanos: 1 } limit { seconds: 7200 }`)
+		want = []string{
+			"timestamp.lt at timestamp.lt: must be less than 1970-01-01T00:00:11Z",
+			"duration.gt wait duration.gt: must be greater than 0.5s",
+			"limit.max limit [provet.v1.field].expr[0]: must be at most 1h",
+		}
+		if got := summary(t, v.Validate(t.Context(), msg)); strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("well formed: got %q\nwant %q", got, want)
 		}
 	})
 
@@ -915,6 +961,12 @@ func TestOptions(t *testing.T) {
 		cerr, ok := err.(*provet.CompilationError)
 		if !ok || cerr.Descriptor.FullName() != "test.v1.UnknownField" || cerr.RuleID != "this.nope == 1" {
 			t.Errorf("got %#v, want a compilation error about the rule of test.v1.UnknownField", err)
+		}
+	})
+
+	t.Run("nil_messages", func(t *testing.T) {
+		if _, err := provet.New(provet.WithMessages(nil, message(t, "Strings", ``), nil), provet.WithMessageDescriptors(nil)); err != nil {
+			t.Errorf("got %v, want nil messages skipped", err)
 		}
 	})
 
@@ -1013,6 +1065,14 @@ func TestFilter(t *testing.T) {
 			`this.name != 'root'  : "this.name != 'root'" returned false`,
 			"string.email user.email string.email: must be a valid email address",
 			"int32.lte user.age int32.lte: must be less than or equal to 150",
+		}},
+		{"mask_empty_paths", provet.FieldMaskFilter(strings.Split("", ",")...), []string{
+			`this.name != 'root'  : "this.name != 'root'" returned false`,
+			"string.email user.email string.email: must be a valid email address",
+			"int32.lte user.age int32.lte: must be less than or equal to 150",
+		}},
+		{"mask_some_empty_paths", provet.FieldMaskFilter("", "user.email", ""), []string{
+			"string.email user.email string.email: must be a valid email address",
 		}},
 		{"mask_wildcard", provet.FieldMaskFilter("user.email", "*"), []string{
 			`this.name != 'root'  : "this.name != 'root'" returned false`,
@@ -1178,6 +1238,9 @@ func TestValidationError(t *testing.T) {
 	}
 	if later := v.Validate(t.Context(), msg).(*provet.ValidationError).ToProto(); !proto.Equal(later, original) {
 		t.Errorf("later validation:\n got %v\nwant %v", later, original)
+	}
+	if got := (*provet.ValidationError)(nil).ToProto(); got == nil || len(got.GetViolations()) != 0 {
+		t.Errorf("nil ToProto: got %v, want no violations", got)
 	}
 }
 
@@ -1377,6 +1440,17 @@ func TestContext(t *testing.T) {
 	if err := v.Validate(ctx, msg); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled before validation: got %v, want context.Canceled", err)
 	}
+
+	// The first rule cancels the context; the second doesn't run.
+	ctx, cancel = context.WithCancel(t.Context())
+	ctx = context.WithValue(ctx, key{}, cancel)
+	calls = nil
+	if err := v.Validate(ctx, message(t, "CallsTwice", `name: "stop"`)); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled between rules: got %v, want context.Canceled", err)
+	}
+	if want := []string{"stop"}; strings.Join(calls, ",") != strings.Join(want, ",") {
+		t.Errorf("calls: got %q, want %q", calls, want)
+	}
 }
 
 func TestSentinels(t *testing.T) {
@@ -1460,6 +1534,70 @@ func TestMapKeyOrder(t *testing.T) {
 	}
 	if want := []string{"flags[false]", "flags[true]", "ints[-3]", "ints[5]", "uints[2]", "uints[9]"}; strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestMapChecks checks maps, which are checked in key order only once
+// something fails: results don't depend on the order of Map.Range, and
+// functions of WithFunction run once per value.
+func TestMapChecks(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	calls := map[string]int{}
+	v := newValidator(t, provet.WithFunction("isAllowed", func(args ...any) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls[args[0].(string)]++
+		return !strings.HasPrefix(args[0].(string), "no"), nil
+	}, new(func(string) bool)))
+	nested := message(t, "MapChecks", `outer { key: "c" value { ints { key: 1 value: "ok" } } }
+		outer { key: "b" value { ints { key: 5 value: "a" } ints { key: -3 value: "a" } ints { key: 0 value: "ok" } } }
+		outer { key: "a" value { flags { key: true value: "a" } flags { key: false value: "ok" } } }
+		outer { key: "d" value { uints { key: 7 value: "ok" } } }`)
+	all := []string{`outer["a"].flags[true]`, `outer["b"].ints[-3]`, `outer["b"].ints[5]`}
+	fields := func(err error) []string {
+		var out []string
+		for _, s := range summary(t, err) {
+			out = append(out, strings.Fields(s)[1])
+		}
+		return out
+	}
+	// Map.Range of dynamic messages follows Go's map order, which varies.
+	for range 50 {
+		if got := fields(v.Validate(t.Context(), nested)); strings.Join(got, " ") != strings.Join(all, " ") {
+			t.Fatalf("got %q, want %q", got, all)
+		}
+		if got := fields(v.Validate(t.Context(), nested, provet.WithFailFast())); strings.Join(got, " ") != all[0] {
+			t.Fatalf("fail fast: got %q, want %q", got, all[:1])
+		}
+		if got := fields(v.Validate(t.Context(), nested, provet.WithMaxViolations(2))); strings.Join(got, " ") != strings.Join(all[:2], " ") {
+			t.Fatalf("max violations: got %q, want %q", got, all[:2])
+		}
+		masked := v.Validate(t.Context(), nested, provet.WithFilter(provet.FieldMaskFilter("outer.ints")))
+		if got := fields(masked); strings.Join(got, " ") != strings.Join(all[1:], " ") {
+			t.Fatalf("field mask: got %q, want %q", got, all[1:])
+		}
+		err := v.Validate(t.Context(), message(t, "MapChecks", `nums { key: 3 value: 4611686018427387904 } nums { key: 1 value: 1 }
+			nums { key: 2 value: 4611686018427387905 } nums { key: 0 value: -1 }`))
+		if rerr, ok := errors.AsType[*provet.RuntimeError](err); !ok || rerr.Field.String() != "nums[2]" {
+			t.Fatalf("runtime error: got %v, want one on nums[2]", err)
+		}
+	}
+
+	msg := message(t, "MapChecks", `calls { key: "b" value: "no1" } calls { key: "a" value: "yes1" } calls { key: "c" value: "no2" }
+		nested_calls { key: "y" value { names: ["yes2", "no3"] } } nested_calls { key: "x" value { names: ["no4"] } }`)
+	want := []string{
+		`allowed calls["b"] [provet.v1.field].values.expr[0]: not allowed`,
+		`allowed calls["c"] [provet.v1.field].values.expr[0]: not allowed`,
+		`allowed nested_calls["x"].names[0] [provet.v1.field].items.expr[0]: not allowed`,
+		`allowed nested_calls["y"].names[1] [provet.v1.field].items.expr[0]: not allowed`,
+	}
+	if got := summary(t, v.Validate(t.Context(), msg)); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	wantCalls := map[string]int{"yes1": 1, "yes2": 1, "no1": 1, "no2": 1, "no3": 1, "no4": 1}
+	if !maps.Equal(calls, wantCalls) {
+		t.Errorf("calls: got %v, want %v", calls, wantCalls)
 	}
 }
 
@@ -1811,13 +1949,22 @@ message_type {
   field { name: "ats" number: 16 type: TYPE_MESSAGE type_name: ".google.protobuf.Timestamp" label: LABEL_REPEATED }
   field { name: "waits" number: 17 type: TYPE_MESSAGE type_name: ".google.protobuf.Duration" label: LABEL_REPEATED }
   field { name: "statuses" number: 18 type: TYPE_ENUM type_name: ".test.v1.Status" label: LABEL_REPEATED }
+  field { name: "v" number: 19 type: TYPE_MESSAGE type_name: ".google.protobuf.Value" }
+  field { name: "st" number: 20 type: TYPE_MESSAGE type_name: ".google.protobuf.Struct" }
+  field { name: "vm" number: 21 type: TYPE_MESSAGE type_name: ".test.v1.rule%d.Shape.VmEntry" label: LABEL_REPEATED }
+  field { name: "kids" number: 22 type: TYPE_MESSAGE type_name: ".test.v1.rule%d.Shape.Kid" label: LABEL_REPEATED }
+  field { name: "s" number: 23 type: TYPE_STRING }
+  field { name: "f" number: 24 type: TYPE_DOUBLE }
   nested_type { name: "NamedEntry" options { map_entry: true }
     field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_MESSAGE type_name: ".test.v1.Leaf" } }
   nested_type { name: "UmEntry" options { map_entry: true }
     field { name: "key" number: 1 type: TYPE_UINT64 } field { name: "value" number: 2 type: TYPE_STRING } }
+  nested_type { name: "VmEntry" options { map_entry: true }
+    field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_MESSAGE type_name: ".google.protobuf.Value" } }
+  nested_type { name: "Kid" field { name: "lv" number: 1 type: TYPE_MESSAGE type_name: ".google.protobuf.ListValue" } }
   oneof_decl { name: "_limit" }
   oneof_decl { name: "_ou64" }
-}`, n, n, strconv.Quote(expression), n, n)
+}`, n, n, strconv.Quote(expression), n, n, n, n)
 	fdp := &descriptorpb.FileDescriptorProto{}
 	if err := (prototext.UnmarshalOptions{Resolver: s}).Unmarshal([]byte(src), fdp); err != nil {
 		t.Fatal(err)
@@ -1827,6 +1974,43 @@ message_type {
 		t.Fatal(err)
 	}
 	msg := dynamicpb.NewMessage(fd.Messages().ByName("Shape"))
+	if err := (prototext.UnmarshalOptions{Resolver: s}).Unmarshal([]byte(text), msg); err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+// fieldRuleMessage returns text as a message of a type whose only rule is
+// the field rule expression on field: trees, a list of Tree, or named, a map
+// of Tree values.
+func fieldRuleMessage(t testing.TB, field, expression, text string) *dynamicpb.Message {
+	t.Helper()
+	s, err := loadSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := fmt.Sprintf(`options { [provet.v1.field] { expr { id: "rule" message: "broken" expression: %s } } }`, strconv.Quote(expression))
+	opts := map[string]string{field: rule}
+	n := ruleCount.Add(1)
+	src := fmt.Sprintf(`name: "test/v1/field%d.proto" package: "test.v1.field%d" syntax: "proto3"
+dependency: "provetpb/v1/provet.proto"
+dependency: "test/v1/test.proto"
+message_type {
+  name: "Items"
+  field { name: "trees" number: 1 type: TYPE_MESSAGE type_name: ".test.v1.Tree" label: LABEL_REPEATED %s }
+  field { name: "named" number: 2 type: TYPE_MESSAGE type_name: ".test.v1.field%d.Items.NamedEntry" label: LABEL_REPEATED %s }
+  nested_type { name: "NamedEntry" options { map_entry: true }
+    field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_MESSAGE type_name: ".test.v1.Tree" } }
+}`, n, n, opts["trees"], n, opts["named"])
+	fdp := &descriptorpb.FileDescriptorProto{}
+	if err := (prototext.UnmarshalOptions{Resolver: s}).Unmarshal([]byte(src), fdp); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := protodesc.NewFile(fdp, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := dynamicpb.NewMessage(fd.Messages().ByName("Items"))
 	if err := (prototext.UnmarshalOptions{Resolver: s}).Unmarshal([]byte(text), msg); err != nil {
 		t.Fatal(err)
 	}
@@ -1880,10 +2064,17 @@ func TestGuards(t *testing.T) {
 		"(this.ou64 ?? 0) - 1 >= -1 && -(this.ou64 ?? 0) <= 0 && (this.ou64 ?? this.u32) * 0 == 0",
 		"sum([this.ou64 ?? 0, this.u32]) >= 0 && sum(this.u64s) >= 0 && sum(this.leaves, #.b) >= 0",
 		"len(uniq([this.ou64 ?? 0, this.u32, 0, this.limit])) > 0 && len(sortBy(this.u64s, int(#))) >= 0",
+		"all(values(this.named), #.b >= 0) && all(keys(this.vm), this.vm[#] == nil || this.vm[#] != 1)",
+		"(this.v ?? 0) != 1 && all(this.v ?? [], # == nil || # != 1) && len((this.tree ?? {'title': ''}).title ?? '') >= 0",
+		"this.lv != nil && len(this.lv) > 0 || this.lv == nil",
+		"this.lv == nil || all(this.lv, # == nil || # != 1)",
+		"all(this.kids, #.lv == nil || len(#.lv) > 0)",
 	}
 	full := `start: 1 limit: 2 tree { title: "x" first { a: "y" } leaves { b: 3 } } tags: "t" ` +
 		`u64: 18446744073709551615 ou64: 9223372036854775808 vals { null_value: NULL_VALUE } vals { number_value: 2 } ` +
-		`lv { values { null_value: NULL_VALUE } } leaves { a: "aa" b: 4 }`
+		`lv { values { null_value: NULL_VALUE } } leaves { a: "aa" b: 4 } named { key: "x" value { b: 1 } } ` +
+		`v { list_value { values { null_value: NULL_VALUE } } } vm { key: "a" value { null_value: NULL_VALUE } } ` +
+		`kids { lv { values { number_value: 1 } } } kids {}`
 	for _, expression := range valid {
 		for _, text := range []string{``, full} {
 			if err := ruleResult(t, expression, text); err != nil && !errors.Is(err, provet.ErrValidation) {
@@ -1929,6 +2120,16 @@ func TestGuards(t *testing.T) {
 		"len(sortBy(this.vals, # ?? 0)) > 0":                                   "sortBy can't order keys of unknown type",
 		"len(uniq(this.leaves)) > 0":                                           "which uniq can't compare",
 		"sum([this.limit, this.u64]) > 0":                                      "which sum fails on",
+		"len((this.tree ?? {}).title) >= 0":                                    "(this.tree ?? {}).title can be unset",
+		"all(this.v ?? [], # > 0)":                                             "# can be unset",
+		"sum(this.v ?? [1]) > 0":                                               "which sum fails on",
+		"all(fromJSON(this.s) ?? [], # > 0)":                                   "# can be unset",
+		"this.tree == nil || (this.named['x'] ?? this.tree).b + 1 > 0":         "can be unset",
+		"(this.named['x'] ?? {'title': 'q'}).b + 1 > 0":                        "can be unset",
+		"all(keys(this.vm), this.vm[#] + 1 > 0)":                               "this.vm[#] can be unset",
+		"this.st == nil || all(keys(this.st), this.st[#] + 1 > 0)":             "this.st[#] can be unset",
+		"let m = {'a': nil}; all(keys(m), m[#] + 1 > 0)":                       "m[#] can be unset",
+		"all(values(this.vm), # + 1 > 0)":                                      "# can be unset",
 	}
 	for expression, want := range invalid {
 		err := ruleResult(t, expression, ``)

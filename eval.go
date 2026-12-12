@@ -42,7 +42,27 @@ type callState struct {
 	now    time.Time
 	nowAny any
 	hasNow bool
+	// pass is how maps are being checked; see validateEntries. incomplete
+	// is set when a map checked in unsortedPass stops at a failing entry.
+	pass       mapPass
+	incomplete bool
 }
+
+// mapPass is how validateEntries checks the maps it meets.
+type mapPass uint8
+
+const (
+	// firstPass checks a map in the order of Map.Range, and again in key
+	// order if anything fails.
+	firstPass mapPass = iota
+	// unsortedPass checks a map nested in one being checked in the order
+	// of Map.Range, stopping at the first failure: the outer map then
+	// checks it again in key order.
+	unsortedPass
+	// sortedPass checks maps in key order: those nested in one being
+	// checked again, and all of them under a Filter of the user.
+	sortedPass
+)
 
 // buffers are the slices a state reuses between calls.
 type buffers struct {
@@ -96,8 +116,14 @@ func newState(ctx context.Context, c callConfig) *state {
 	st.violations = st.spare[:0]
 	st.ctx, st.done = ctx, ctx.Done()
 	st.maxViolations, st.nowFn, st.filter = c.maxViolations, c.nowFn, c.filter
-	if _, ok := c.filter.(everything); ok {
+	switch c.filter.(type) {
+	case everything:
 		st.filter = nil
+	case nil, fieldMask:
+	default:
+		// Maps are sorted at once, so that the filter, like functions of
+		// WithFunction, runs once per value: see validateEntries.
+		st.pass = sortedPass
 	}
 	return st
 }
@@ -386,44 +412,110 @@ func (p *valuePlan) validateItems(st *state, list protoreflect.List) {
 	}
 }
 
-// validateEntries checks the entries of m in key order, so violations come
-// in a stable order and fail fast always reports the same one. The entries
-// live on the state's stack while they are checked.
+// validateEntries checks the entries of m as if in key order, so violations
+// come in a stable order and fail fast always reports the same one. The
+// entries live on the state's stack while they are checked. Sorting costs,
+// so they are first checked in the order of Map.Range. Entries that pass
+// can be checked in any order, so once one fails, only the rest is sorted
+// and checked in key order. The failing entry keeps what it recorded if it
+// comes first among them, and its check was complete; otherwise that is
+// dropped and it is checked again with the rest. Maps nested in an entry
+// checked unsorted stop at their first failing entry, which leaves the check
+// incomplete; those nested in an entry checked in key order are sorted at
+// once, so each map is checked at most twice. Maps whose rules call
+// functions of WithFunction are sorted at once too, as are all maps under a
+// Filter other than FieldMaskFilter, so that the user's code runs once per
+// value.
 func (p *valuePlan) validateEntries(st *state, m protoreflect.Map) {
 	start := len(st.entries)
 	st.entries = slices.Grow(st.entries, m.Len())
 	m.Range(st.collectEntry)
 	entries := st.entries[start:]
-	slices.SortFunc(entries, p.compareKeys)
-	for i := range entries {
-		if st.cancelled() {
-			break
+	switch {
+	case p.sortFirst || st.pass == sortedPass:
+		slices.SortFunc(entries, p.compareKeys)
+		p.validateSorted(st, entries)
+	case st.pass == unsortedPass:
+		if p.validateUnsorted(st, entries) < len(entries) {
+			st.incomplete = true
 		}
-		e := &entries[i]
-		if st.filter != nil {
-			st.path[len(st.path)-1] = p.elem.AtKey(e.key)
+	default:
+		violations, fields := len(st.violations), len(st.fields)
+		st.pass = unsortedPass
+		if i := p.validateUnsorted(st, entries); i < len(entries) {
+			rest := entries[i+1:]
+			slices.SortFunc(rest, p.compareKeys)
+			st.pass = sortedPass
+			if st.incomplete || len(rest) > 0 && p.compareKeys(rest[0], entries[i]) < 0 {
+				st.rollback(violations, fields)
+				slices.SortFunc(entries[i:], p.compareKeys)
+				p.validateSorted(st, entries[i:])
+			} else if !st.stop() {
+				p.validateSorted(st, rest)
+			}
 		}
-		vstart := len(st.violations)
-		p.keys.validate(st, e.key.Value(), nil)
-		for j := vstart; j < len(st.violations); j++ {
-			st.violations[j].ForKey = true
-		}
-		if !st.stop() {
-			p.values.validate(st, e.val, nil)
-		}
-		if len(st.violations) > vstart {
-			el := p.elem.AtKey(e.key)
-			st.appendField(vstart, &el)
-		}
-		if st.stop() {
-			break
-		}
+		st.pass, st.incomplete = firstPass, false
 	}
 	clear(st.entries[start:])
 	st.entries = st.entries[:start]
 	if st.filter != nil {
 		st.path[len(st.path)-1] = p.elem
 	}
+}
+
+// validateUnsorted checks entries in order until one fails, and returns its
+// index, or len(entries) if none does.
+func (p *valuePlan) validateUnsorted(st *state, entries []mapEntry) int {
+	for i := range entries {
+		if st.cancelled() {
+			return i
+		}
+		start := len(st.violations)
+		if p.validateEntry(st, &entries[i]); st.err != nil || len(st.violations) > start {
+			return i
+		}
+	}
+	return len(entries)
+}
+
+func (p *valuePlan) validateSorted(st *state, entries []mapEntry) {
+	for i := range entries {
+		if st.cancelled() {
+			break
+		}
+		if p.validateEntry(st, &entries[i]); st.stop() {
+			break
+		}
+	}
+}
+
+func (p *valuePlan) validateEntry(st *state, e *mapEntry) {
+	if st.filter != nil {
+		st.path[len(st.path)-1] = p.elem.AtKey(e.key)
+	}
+	start := len(st.violations)
+	p.keys.validate(st, e.key.Value(), nil)
+	for j := start; j < len(st.violations); j++ {
+		st.violations[j].ForKey = true
+	}
+	if !st.stop() {
+		p.values.validate(st, e.val, nil)
+	}
+	if len(st.violations) > start {
+		el := p.elem.AtKey(e.key)
+		st.appendField(start, &el)
+	}
+}
+
+// rollback drops the violations and field path elements recorded since
+// the given lengths, and the error that stopped validation since: there was
+// none before, as validation checks nothing once stopped.
+func (st *state) rollback(violations, fields int) {
+	clear(st.violations[violations:])
+	st.violations = st.violations[:violations]
+	clear(st.fields[fields:])
+	st.fields = st.fields[:fields]
+	st.err, st.runtime, st.runtimeAt = nil, nil, 0
 }
 
 // oneofRequired enforces (buf.validate.oneof).required.

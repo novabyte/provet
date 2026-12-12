@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +61,10 @@ func newExprCompiler(user []expr.Option) *exprCompiler {
 // message `this`. Expressions can't name them, as identifiers have no dots.
 const thisPrefix = "this."
 
+// intBits is the size of int. Expressions read 64-bit integer fields as
+// int and uint, so custom rules need 64 bits.
+var intBits = strconv.IntSize
+
 // exprRule is a custom rule to compile, with the site its violations are
 // reported at; message rules have none.
 type exprRule struct {
@@ -101,9 +107,14 @@ type exprSet struct {
 	bound   *boundRule
 	usesNow bool
 	usesCtx bool
+	// calls is set when the expressions call functions of WithFunction.
+	calls bool
 	// usesTick is set when the expressions have closures, which count
-	// their iterations; maxIterations is then their limit.
+	// their iterations; maxIterations is then their limit. usesWalk is set
+	// when builtins in closures walk lists or maps, which count their
+	// items as iterations too.
 	usesTick      bool
+	usesWalk      bool
 	maxIterations int
 	// programs run in order; violations they report have the rules message
 	// of their site.
@@ -111,18 +122,15 @@ type exprSet struct {
 }
 
 // fieldSet compiles the rules of a field value, of one item when item is
-// set.
+// set. Rules of a list or map convert only what they read of its items or
+// values, as message rules do of their fields; see compile.
 func (c *exprCompiler) fieldSet(rules []exprRule, fd protoreflect.FieldDescriptor, item bool, bound *boundRule) (*exprSet, error) {
 	set := &exprSet{fd: fd, bound: bound}
 	this := fieldShape(fd)
 	if item {
 		this = valueShape(fd)
-	}
-	if this.kind != messageKind {
-		if item {
+		if this.kind != messageKind {
 			set.conv = c.convs.single(fd)
-		} else {
-			set.conv = c.convs.field(fd)
 		}
 	}
 	return c.compile(set, rules, c.types.fieldType(fd, item), this, fd)
@@ -149,8 +157,14 @@ func (c *exprCompiler) compile(set *exprSet, rules []exprRule, thisType types.Ty
 			err = compileErr(desc, id, "compiling the expression panicked: %v", r)
 		}
 	}()
+	if intBits < 64 {
+		if len(rules) > 0 {
+			id = rules[0].rule.GetId()
+		}
+		return nil, compileErr(desc, id, "custom rules need a 64-bit platform: int is %d bits wide here, so 64-bit integer fields would wrap when converted", intBits)
+	}
 	md := this.md
-	env := types.Map{"this": thisType, "now": types.TypeOf(time.Time{}), ctxVar: contextType, tickVar: tickType}
+	env := types.Map{"this": thisType, "now": types.TypeOf(time.Time{}), ctxVar: contextType, tickVar: tickType, walkVar: walkType}
 	if set.bound != nil {
 		env["rules"], env["rule"] = types.TypeOf(set.bound.rules), types.TypeOf(set.bound.rule)
 	}
@@ -177,17 +191,23 @@ func (c *exprCompiler) compile(set *exprSet, rules []exprRule, thisType types.Ty
 		if set.bound != nil {
 			a.rules, a.rule = &shape{kind: messageKind, md: set.bound.rulesDesc}, fieldShape(set.bound.ruleDesc)
 		}
-		if err := a.visit(tree.Node, nil, useValue); err != nil {
+		if err := a.analyze(tree.Node); err != nil {
 			return nil, compileErr(desc, id, "%w", err)
 		}
+		calls := &userCalls{}
+		ast.Walk(&tree.Node, calls)
+		set.calls = set.calls || calls.found
 		for _, operand := range a.wraps {
 			ast.Patch(operand, &ast.CallNode{Callee: &ast.IdentifierNode{Value: "$any"}, Arguments: []ast.Node{*operand}})
 		}
+		walks := &chargeWalks{}
+		ast.Walk(&tree.Node, walks)
 		unsigned := &unsignedOps{cache: &config.NtCache}
 		ast.Walk(&tree.Node, unsigned)
-		ticks := &tickClosures{}
+		ticks := &tickClosures{walks: walks.found}
 		ticks.patch(&tree.Node)
 		set.usesTick = set.usesTick || ticks.found
+		set.usesWalk = set.usesWalk || walks.found
 		trees[i] = parsed{tree: tree, config: config, patched: len(a.wraps) > 0 || unsigned.changed || ticks.found}
 	}
 
@@ -222,6 +242,9 @@ func (c *exprCompiler) compile(set *exprSet, rules []exprRule, thisType types.Ty
 	set.usesNow, set.usesCtx, set.maxIterations = use.now, use.ctx, c.maxIterations
 	switch {
 	case md == nil:
+		if set.conv == nil {
+			set.conv = c.convs.fieldReads(set.fd, &use.reads, use.bare)
+		}
 	case use.bare:
 		set.message, set.whole = true, c.convs.wholeMessage(md)
 	default:
@@ -283,6 +306,18 @@ func (r *reservedNames) Visit(node *ast.Node) {
 	}
 }
 
+// userCalls finds calls to functions of WithFunction, which validation must
+// not run more often than rules call them.
+type userCalls struct {
+	found bool
+}
+
+func (u *userCalls) Visit(node *ast.Node) {
+	if n, ok := (*node).(*ast.CallNode); ok && userFunction(n) {
+		u.found = true
+	}
+}
+
 // tickVar is the variable that holds the function closures call at each
 // iteration, which counts them and stops the rule; see exprRunner.next.
 // Programs read it once into tickLocal, which is faster to read than the
@@ -294,9 +329,21 @@ const (
 
 var tickType = reflectType{reflect.TypeFor[func() bool]()}
 
+// walkVar is the variable that holds the function builtins inside closures
+// pass the lists and maps they walk to, which counts their items as
+// iterations; see exprRunner.charge. Programs read it once into walkLocal.
+const (
+	walkVar   = "$walk"
+	walkLocal = "$w"
+)
+
+var walkType = reflectType{reflect.TypeFor[func(any) any]()}
+
 // tickClosures makes the body of every closure call the function of
-// tickVar first. The call is typed, so it runs without allocating.
+// tickVar first. The call is typed, so it runs without allocating. walks
+// is set when chargeWalks found walks, whose calls read walkLocal.
 type tickClosures struct {
+	walks bool
 	found bool
 }
 
@@ -306,9 +353,17 @@ func (t *tickClosures) patch(root *ast.Node) {
 	if !t.found {
 		return
 	}
-	tick := &ast.IdentifierNode{Value: tickVar}
-	tick.SetType(tickType.t)
-	let := &ast.VariableDeclaratorNode{Name: tickLocal, Value: tick, Expr: *root}
+	declare(root, tickLocal, tickVar, tickType.t)
+	if t.walks {
+		declare(root, walkLocal, walkVar, walkType.t)
+	}
+}
+
+// declare makes root read the variable name of type t into local first.
+func declare(root *ast.Node, local, name string, t reflect.Type) {
+	fn := &ast.IdentifierNode{Value: name}
+	fn.SetType(t)
+	let := &ast.VariableDeclaratorNode{Name: local, Value: fn, Expr: *root}
 	let.SetNature(*(*root).Nature())
 	ast.Patch(root, let)
 }
@@ -326,6 +381,117 @@ func (t *tickClosures) Visit(node *ast.Node) {
 	body.SetNature(*p.Node.Nature())
 	p.Node = body
 	t.found = true
+}
+
+// chargeWalks makes the builtins and operators inside closures that walk a
+// list or map (see builtinUse.walks, and provet's unique; in on lists; ==
+// and != on lists and maps) pass it to the function of walkLocal first,
+// which counts its items as iterations, so WithMaxRuleIterations bounds
+// them. The calls are typed, so
+// they run without allocating, and have the type of what they pass on.
+// Lists and maps written in the expression aren't counted, nor are ranges
+// that Expr's optimizer turns into comparisons, as in x in 1..10, or sums
+// computed without walking a list. It runs on a checked tree, before
+// unsignedOps.
+type chargeWalks struct {
+	found bool
+}
+
+func (c *chargeWalks) Visit(node *ast.Node) {
+	// The bodies of nested closures are walked again, but their walks are
+	// counted once.
+	if p, ok := (*node).(*ast.PredicateNode); ok {
+		ast.Walk(&p.Node, walkCharges{c})
+	}
+}
+
+type walkCharges struct {
+	c *chargeWalks
+}
+
+func (w walkCharges) Visit(node *ast.Node) {
+	switch n := (*node).(type) {
+	case *ast.BinaryNode:
+		switch n.Operator {
+		case "in":
+			if r, ok := n.Right.(*ast.BinaryNode); ok && r.Operator == ".." && isInteger(r.Left) && isInteger(r.Right) {
+				return
+			}
+			if k := n.Right.Nature().Kind; k != reflect.Map && k != reflect.Struct {
+				w.charge(&n.Right)
+			}
+		case "==", "!=":
+			for _, side := range []*ast.Node{&n.Left, &n.Right} {
+				switch (*side).Nature().Kind {
+				case reflect.Slice, reflect.Array, reflect.Map:
+					w.charge(side)
+				}
+			}
+		}
+	case *ast.BuiltinNode:
+		w.args(n.Name, builtins[n.Name].walks, n.Arguments)
+	case *ast.CallNode:
+		if id, ok := n.Callee.(*ast.IdentifierNode); ok && id.Value == "unique" {
+			w.args(id.Value, 1, n.Arguments)
+		}
+	}
+}
+
+func isInteger(n ast.Node) bool {
+	_, ok := n.(*ast.IntegerNode)
+	return ok
+}
+
+// args charges the first count args, all of them when count is -1, unless
+// a predicate is passed, whose closure counts the iterations.
+func (w walkCharges) args(name string, count int, args []ast.Node) {
+	if count == 0 || slices.ContainsFunc(args, func(arg ast.Node) bool { _, ok := arg.(*ast.PredicateNode); return ok }) {
+		return
+	}
+	for i := range args {
+		if count >= 0 && i >= count {
+			return
+		}
+		if name == "sum" {
+			// sum(map(l, p)) adds what p gives without making the list,
+			// and sum(m..n) is computed.
+			if b, ok := args[i].(*ast.BuiltinNode); ok && b.Name == "map" {
+				continue
+			}
+			if b, ok := args[i].(*ast.BinaryNode); ok && b.Operator == ".." {
+				continue
+			}
+		}
+		w.charge(&args[i])
+	}
+}
+
+// charge passes arg to the function of walkLocal, unless its values can't
+// be lists or maps.
+func (w walkCharges) charge(arg *ast.Node) {
+	switch n := (*arg).(type) {
+	case *ast.ArrayNode, *ast.MapNode, *ast.NilNode:
+		return
+	case *ast.CallNode:
+		if id, ok := n.Callee.(*ast.IdentifierNode); ok && id.Value == walkLocal {
+			return
+		}
+	}
+	nt := (*arg).Nature()
+	switch nt.Kind {
+	case reflect.Slice, reflect.Array, reflect.Map, reflect.Interface, reflect.Invalid:
+	default:
+		return
+	}
+	if nt.Nil || nt.Type == reflect.TypeFor[[]byte]() {
+		return
+	}
+	callee := &ast.IdentifierNode{Value: walkLocal}
+	callee.SetType(walkType.t)
+	call := &ast.CallNode{Callee: callee, Arguments: []ast.Node{*arg}}
+	call.SetNature(*nt)
+	ast.Patch(arg, call)
+	w.c.found = true
 }
 
 // config returns the Expr configuration of one expression. provet's
@@ -362,10 +528,11 @@ func program(tree *parser.Tree, config *conf.Config) (*vm.Program, error) {
 type exprRunner struct {
 	vm  vm.VM
 	env map[string]any
-	// tick is the method value of next, made once per runner. ticks counts
-	// the iterations of the program running, which stops past limit, or
-	// when done is closed.
+	// tick and walk are the method values of next and charge, made once
+	// per runner. ticks counts the iterations of the program running,
+	// which stops past limit, or when done is closed.
 	tick  func() bool
+	walk  func(any) any
 	ticks int
 	limit int
 	done  <-chan struct{}
@@ -373,7 +540,7 @@ type exprRunner struct {
 
 var runnerPool = sync.Pool{New: func() any {
 	r := &exprRunner{env: make(map[string]any, 4)}
-	r.tick = r.next
+	r.tick, r.walk = r.next, r.charge
 	return r
 }}
 
@@ -401,6 +568,36 @@ func (r *exprRunner) next() bool {
 		}
 	}
 	return true
+}
+
+// charge counts the items of v, a list or map a builtin walks inside a
+// closure, as iterations, and returns v.
+func (r *exprRunner) charge(v any) any {
+	n := 0
+	switch v := v.(type) {
+	case []any:
+		n = len(v)
+	case map[string]any:
+		n = len(v)
+	default:
+		switch rv := reflect.ValueOf(v); rv.Kind() {
+		case reflect.Slice, reflect.Array, reflect.Map:
+			n = rv.Len()
+		}
+	}
+	before := r.ticks
+	r.ticks += n
+	if r.limit > 0 && r.ticks > r.limit {
+		panic(errIterations)
+	}
+	if r.done != nil && before&^(pollEvery-1) != r.ticks&^(pollEvery-1) {
+		select {
+		case <-r.done:
+			panic(errStopped)
+		default:
+		}
+	}
+	return v
 }
 
 func (s *exprSet) check(st *state, val protoreflect.Value) {
@@ -448,9 +645,12 @@ func (s *exprSet) run(st *state, val protoreflect.Value, msg protoreflect.Messag
 	}
 	if s.usesTick {
 		env[tickVar], r.limit, r.done = r.tick, s.maxIterations, st.done
+		if s.usesWalk {
+			env[walkVar] = r.walk
+		}
 	}
 	for i := range s.programs {
-		if s.runProgram(st, r, &s.programs[i], val, ruleVal) {
+		if i > 0 && st.cancelled() || s.runProgram(st, r, &s.programs[i], val, ruleVal) {
 			break
 		}
 	}

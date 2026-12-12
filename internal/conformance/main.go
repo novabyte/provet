@@ -12,11 +12,11 @@
 // The suite writes custom rules in CEL fields, which provet rejects, so the
 // executor first moves them into provet.v1 options (see cel.go) and
 // translates the CEL the suite uses into Expr: method calls, macros such as
-// all and exists, uint literals, size, format and some conversions (see
-// translate.go). Rule paths are mapped back to the CEL fields before the
-// results are compared. What is left in expected_failures.yaml are CEL with
-// no Expr equivalent (dyn) and reads of unset fields, which provet reads as
-// nil and rejects unless guarded.
+// all and exists, has(), reads of unset fields, which CEL reads as their
+// defaults, integer division, uint literals, size, format and some
+// conversions (see translate.go). Rule paths are mapped back to the CEL
+// fields before the results are compared. What is left in
+// expected_failures.yaml is CEL with no Expr equivalent (dyn).
 //
 // It is a separate module so provet's go.mod stays free of the test suite's
 // dependencies.
@@ -66,10 +66,15 @@ func main() {
 }
 
 func run(req *harness.TestConformanceRequest) (*harness.TestConformanceResponse, error) {
-	migrate(req.GetFdset())
 	files, err := protodesc.NewFiles(req.GetFdset())
 	if err != nil {
 		return nil, fmt.Errorf("parse descriptors: %w", err)
+	}
+	if err := migrate(req.GetFdset(), files); err != nil {
+		return nil, err
+	}
+	if files, err = protodesc.NewFiles(req.GetFdset()); err != nil {
+		return nil, fmt.Errorf("parse migrated descriptors: %w", err)
 	}
 	types := &protoregistry.Types{}
 	for file := range files.RangeFiles {

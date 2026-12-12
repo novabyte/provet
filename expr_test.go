@@ -440,8 +440,9 @@ func TestUniq(t *testing.T) {
 }
 
 // TestUnique checks that unique compares ints, uints, floats, strings, bytes
-// and bools, rejects items of other types known when the rule compiles, and
-// fails when it runs on items of other types only known then.
+// and bools as CEL does, takes lists of any type, rejects items of other
+// types known when the rule compiles, and fails when it runs on items of
+// other types only known then.
 func TestUnique(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -460,6 +461,15 @@ func TestUnique(t *testing.T) {
 		{"unique([b'a', b'b']) && !unique([b'a', b'a'])", ``, true},
 		{"unique(map(this.vals, # ?? 0))", `vals { number_value: 1 } vals { string_value: "a" }`, true},
 		{"unique(map(this.vals, # ?? 0))", `vals { number_value: 1 } vals { number_value: 1 }`, false},
+		{"unique(split(this.s, ','))", `s: "a,b"`, true},
+		{"unique(split(this.s, ','))", `s: "a,a"`, false},
+		{"unique(1..3) && unique(this.start..this.end) && unique(keys(this.named))", `start: 1 end: 3 named { key: "a" value {} }`, true},
+		{"unique([1, 1.0])", ``, false},
+		{"unique([this.u64, 1.0])", `u64: 1`, false},
+		{"unique([this.u64, 1])", `u64: 1`, false},
+		{"unique([this.u64, -1]) && unique([this.u64, 18446744073709551615.5, 1.5])", `u64: 18446744073709551615`, false},
+		{"unique([b'a', 'a']) && unique([0.0 / 0.0, 0.0 / 0.0]) && unique([1, 1.5, '1', true])", ``, true},
+		{"unique(concat(map(this.vals, # ?? 0), [1]))", `vals { number_value: 1 }`, false},
 	} {
 		if got := ruleCheck(t, tt.expression, tt.text); got != tt.want {
 			t.Errorf("%s on %q: got %v, want %v", tt.expression, tt.text, got, tt.want)
@@ -472,14 +482,115 @@ func TestUnique(t *testing.T) {
 		"unique([[1], [2]])":          "are lists, which unique can't compare",
 		"unique([{'a': 1}])":          "are maps or messages, which unique can't compare",
 		"unique([1, duration('1s')])": "are durations, which unique can't compare",
+		"unique(this.s)":              "unique takes a list, but this.s is string",
+		"unique(b'ab')":               "unique takes a list",
 	} {
 		if got := compileErrText(t, expression); !strings.Contains(got, want) {
 			t.Errorf("%s: got %q, want it to contain %q", expression, got, want)
 		}
 	}
-	err := ruleResult(t, "unique(map(this.vals, # ?? 0))", `vals { number_value: 1 } vals { list_value {} }`)
-	if rerr, ok := errors.AsType[*provet.RuntimeError](err); !ok || !strings.Contains(rerr.Err.Error(), "unique can't compare items of type []interface {}") {
-		t.Errorf("unique over a list Value: got %v, want a RuntimeError", err)
+	for _, tt := range []struct{ expression, text, want string }{
+		{"unique(map(this.vals, # ?? 0))", `vals { number_value: 1 } vals { list_value {} }`, "unique can't compare items of type []interface {}"},
+	} {
+		err := ruleResult(t, tt.expression, tt.text)
+		if rerr, ok := errors.AsType[*provet.RuntimeError](err); !ok || !strings.Contains(rerr.Err.Error(), tt.want) {
+			t.Errorf("%s on %q: got %v, want a RuntimeError containing %q", tt.expression, tt.text, err, tt.want)
+		}
+	}
+}
+
+// TestFunctionArguments checks that provet's functions reject arguments of
+// other kinds of numbers when the rule compiles, as Expr's checker lets
+// integers of any kind fill float and int parameters, and fail when they
+// run on values of unknown type that they don't take.
+func TestFunctionArguments(t *testing.T) {
+	t.Parallel()
+	for expression, want := range map[string]string{
+		"!isNan(this.start)":                         "isNan takes a float, but this.start is an int",
+		"!isInf(this.u64)":                           "isInf takes a float, but this.u64 is an unsigned int",
+		"!isInf(this.f, this.u32)":                   "isInf takes an int, but this.u32 is an unsigned int",
+		"isIp('1.2.3.4', this.u64)":                  "isIp takes an int, but this.u64 is an unsigned int",
+		"isIpPrefix('1.2.3.0/24', this.u32, true)":   "isIpPrefix takes an int, but this.u32 is an unsigned int",
+		"!isNan(this.v ?? 0)":                        "isNan takes a float, but 0 is an int",
+		"!isNan(this.limit ?? 0.5)":                  "isNan takes a float, but this.limit is an int",
+		"!isInf(this.start > 0 ? this.f : this.end)": "isInf takes a float, but this.end is an int",
+		"isIp('1.2.3.4', this.ou64 ?? 4)":            "isIp takes an int, but this.ou64 is an unsigned int",
+	} {
+		if got := compileErrText(t, expression); !strings.Contains(got, want) {
+			t.Errorf("%s: got %q, want it to contain %q", expression, got, want)
+		}
+	}
+	for _, tt := range []struct{ expression, text string }{
+		{"!isNan(this.f) && !isInf(1) && !isInf(-1) && !isInf(2 * 3) && isInf(1.0 / 0.0, 1) && !isInf(this.f, -1)", `f: 1.5`},
+		{"isIp('1.2.3.4', 4) && isIpPrefix('1.2.3.0/24', 4, true) && isIp('::1', int(this.u32)) && isIp('::1', this.limit ?? 6)", `u32: 6`},
+		{"!isNan(this.v ?? 0.0) && !isInf(this.v ?? 0.0)", ``},
+		{"!isNan(this.v ?? 0.0)", `v { number_value: 1 }`},
+	} {
+		if !ruleCheck(t, tt.expression, tt.text) {
+			t.Errorf("%s on %q: got a violation", tt.expression, tt.text)
+		}
+	}
+	for _, tt := range []struct{ expression, text, want string }{
+		{"!isNan(this.v ?? 0.0)", `v { string_value: "x" }`, "isNan: argument 1 is string, wanted a float"},
+		{"isEmail(this.v ?? '')", `v { number_value: 1 }`, "isEmail: argument 1 is float64, wanted a string"},
+		{"isIp('::1', this.v ?? 6)", `v { number_value: 6 }`, "isIp: argument 2 is float64, wanted an int"},
+	} {
+		err := ruleResult(t, tt.expression, tt.text)
+		if rerr, ok := errors.AsType[*provet.RuntimeError](err); !ok || !strings.Contains(rerr.Err.Error(), tt.want) {
+			t.Errorf("%s on %q: got %v, want a RuntimeError containing %q", tt.expression, tt.text, err, tt.want)
+		}
+	}
+}
+
+// TestFunctionResults checks that results of WithFunction functions whose
+// return type can hold nil must be guarded, as unset fields must.
+func TestFunctionResults(t *testing.T) {
+	t.Parallel()
+	opts := []provet.ValidatorOption{
+		provet.WithFunction("lookup", func(...any) (any, error) { return nil, nil }, new(func(string) any)),
+		provet.WithFunction("name", func(...any) (any, error) { return "x", nil }, new(func(string) string)),
+		provet.WithFunction("names", func(...any) (any, error) { return []string{"a"}, nil }, new(func() []string)),
+		provet.WithFunction("counts", func(...any) (any, error) { return map[string]int(nil), nil }, new(func() map[string]int)),
+	}
+	for expression, want := range map[string]string{
+		"len(lookup('a')) > 0":  "lookup(\"a\") can be nil",
+		"lookup('a').x == 1":    "can be unset (nil), so reading x",
+		"len(names()) > 0":      "names() can be nil",
+		"counts()['a'] + 1 > 0": "can be unset (nil), so reading",
+		"all(names(), # != '')": "names() can be nil",
+	} {
+		err := newValidator(t, opts...).Validate(t.Context(), ruleMessage(t, expression, ``))
+		if cerr, ok := errors.AsType[*provet.CompilationError](err); !ok || !strings.Contains(cerr.Err.Error(), want) {
+			t.Errorf("%s: got %v, want a CompilationError containing %q", expression, err, want)
+		}
+	}
+	for _, expression := range []string{
+		"len(lookup('a') ?? '') == 0 && lookup('a') == nil",
+		"let r = lookup('a'); r == nil || len(r) > 0",
+		"len(name('a')) > 0 && isEmail(name('a') + '@example.com')",
+		"all(names() ?? [], len(#) > 0) && len(counts() ?? {}) == 0",
+	} {
+		if !ruleCheck(t, expression, ``, opts...) {
+			t.Errorf("%s: got a violation", expression)
+		}
+	}
+}
+
+// TestAnalysisBudget checks that expressions whose analysis takes too much
+// work, such as deeply nested reduce calls, fail to compile quickly.
+func TestAnalysisBudget(t *testing.T) {
+	t.Parallel()
+	body := "#acc"
+	for range 30 {
+		body = "reduce(this.tags, [" + body + "], 0)"
+	}
+	expression := "first([reduce(this.tags, " + body + ", 0)]) != nil"
+	start := time.Now()
+	if got := compileErrText(t, expression); !strings.Contains(got, "the expression is too complex to analyze") {
+		t.Errorf("got %q, want an expression too complex to analyze", got)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("the analysis stopped after %v", took)
 	}
 }
 
@@ -592,6 +703,14 @@ func TestRuleIterations(t *testing.T) {
 		{"sum(this.tags, len(#)) > 0 && one(this.tags, # == 't1')", tags(3), 6},
 		{"len(sortBy(this.tags, #)) == 3", tags(3), 3},
 		{"sum(map(this.tags, len(#))) == 6 && sum(this.tags, 1) == 3", tags(3), 6},
+		// Builtins and operators in closures that walk a list or map count
+		// its items, once however deeply the closures nest.
+		{"all(this.tags, # in this.tags)", tags(3), 12},
+		{"all(this.u64s, sum(this.u64s) > 0)", `u64s: [1, 2, 3]`, 12},
+		{"all(this.tags, len(uniq(this.tags)) > 0 && len(keys(this.named)) == 1)", tags(3) + ` named { key: "a" value {} }`, 15},
+		{"all(this.tags, all(this.tags, # in this.tags))", tags(2), 14},
+		{"all(this.tags, this.tags == this.tags && # in ['t0', 't1', 't2'])", tags(3), 21},
+		{"all(this.tags, 1 in 1..3 && unique(this.tags) && sum(1..2) == 3)", tags(3), 12},
 		{"this.start > 0", `start: 1`, 0},
 	} {
 		if tt.iterations > 0 {
@@ -607,6 +726,26 @@ func TestRuleIterations(t *testing.T) {
 		}
 		if !ruleCheck(t, tt.expression, tt.text, provet.WithMaxRuleIterations(0)) {
 			t.Errorf("%s without a limit: got a violation", tt.expression)
+		}
+	}
+
+	// Builtins that walk a long list in a closure stop at the limit.
+	var u64s strings.Builder
+	for i := range 20000 {
+		fmt.Fprintf(&u64s, "u64s: %d ", i+1)
+	}
+	for _, expression := range []string{
+		"all(this.u64s, # in this.u64s)",
+		"all(this.u64s, sum(this.u64s) > 0)",
+		"all(this.u64s, len(uniq(this.u64s)) > 0)",
+	} {
+		start := time.Now()
+		err := newValidator(t, provet.WithMaxRuleIterations(25000)).Validate(t.Context(), ruleMessage(t, expression, u64s.String()))
+		if rerr, ok := errors.AsType[*provet.RuntimeError](err); !ok || !strings.Contains(rerr.Err.Error(), "exceeded 25000 iterations") {
+			t.Errorf("%s: got %v, want a RuntimeError about the limit", expression, err)
+		}
+		if took := time.Since(start); took > time.Second {
+			t.Errorf("%s stopped after %v", expression, took)
 		}
 	}
 }
@@ -709,6 +848,62 @@ func TestTimeZones(t *testing.T) {
 	} {
 		if !ruleCheck(t, expression, `at { seconds: 1767225600 }`) {
 			t.Errorf("%s: got a violation", expression)
+		}
+	}
+}
+
+// TestFieldRulesPartial checks that field rules on lists and maps of
+// messages, which convert only what they read of the items and values,
+// give the results of the same rules that convert them whole, as using
+// `this` whole does.
+func TestFieldRulesPartial(t *testing.T) {
+	t.Parallel()
+	texts := map[string][]string{
+		"trees": {
+			``,
+			`trees { title: "a" leaves { b: 1 } } trees { title: "b" first { a: "y" b: 1 } }`,
+			`trees { title: "" leaves { b: -1 } leaves { b: 2 } } trees { first { a: "x" } } trees {}`,
+		},
+		"named": {
+			``,
+			`named { key: "x" value { title: "a" leaves { b: 1 } } } named { key: "y" value { first { b: 1 } } }`,
+			`named { key: "a" value { title: "bad" leaves { b: -1 } } } named { key: "x" value { title: "bad" } } named { key: "z" value {} }`,
+		},
+	}
+	rules := map[string][]string{
+		"trees": {
+			"all(this, #.title != '')",
+			"len(this) <= 2",
+			"all(this, all(#.leaves, #.b >= 0))",
+			"sum(this, len(#.leaves)) < 2",
+			"len(this) == 0 || this[0].first?.a != 'x' && this[len(this) - 1].title != 'b'",
+			"count(this, #.first != nil) <= 1 && any(this, #.first?.b == 1) || len(this) != 2",
+			"findIndex(this, #.title == 'b') != 1 && all(map(this, #.first), # == nil || #.a != 'x')",
+			"len(this) == 0 || this[0] != nil && this[0].title == 'a'",
+		},
+		"named": {
+			"len(this) <= 2",
+			"all(values(this), #.title != '')",
+			"all(keys(this), this[#].first?.b != 1)",
+			"(this['x']?.title ?? '') != 'bad' && (this.x?.leaves ?? []) == []",
+			"'x' in this || len(this) == 0",
+			"all(values(this), all(#.leaves, #.b >= 0)) && none(keys(this), # == 'z')",
+			"this['a'] == nil || len(this['a'].leaves) == 0",
+		},
+	}
+	v := newValidator(t)
+	for field, expressions := range rules {
+		for _, expression := range expressions {
+			for _, text := range texts[field] {
+				partial := v.Validate(t.Context(), fieldRuleMessage(t, field, expression, text))
+				whole := v.Validate(t.Context(), fieldRuleMessage(t, field, "("+expression+") && this != nil", text))
+				if partial != nil && !errors.Is(partial, provet.ErrValidation) {
+					t.Errorf("%s on %q: %v", expression, text, partial)
+				}
+				if fmt.Sprint(partial) != fmt.Sprint(whole) {
+					t.Errorf("%s on %q: got %v, and %v when converted whole", expression, text, partial, whole)
+				}
+			}
 		}
 	}
 }

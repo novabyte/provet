@@ -4,25 +4,105 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/conf"
+	"github.com/expr-lang/expr/parser"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // celPatches translates the CEL syntax the suite uses into Expr when provet
 // compiles an expression. celCalls rewrites what needs no types; celTyped
 // then rewrites what depends on the types Expr's checker infers, which it
 // keeps state for between its passes, so each compilation gets its own.
+// What depends on the descriptors, which Expr's types don't tell, such as
+// field presence, celDefaults rewrites in the source before.
+//
+// The functions are the harness's, for the patches to call. has only
+// declares CEL's has() to Expr, so that the checker types its argument for
+// celTyped, which replaces every call.
 func celPatches() []expr.Option {
 	return []expr.Option{
+		expr.Function("has", func(...any) (any, error) { return nil, errors.New("has() was not translated") }, new(func(any) bool)),
+		expr.Function("celHasValue", celHasValue, new(func(any) bool)),
+		expr.Function("celDivideInt", celDivide, new(func(int, int) int)),
+		expr.Function("celDivideUint", celDivide, new(func(uint, uint) uint)),
+		expr.Function("celDivide", celDivide, new(func(any, any) any)),
 		expr.Patch(celCalls{}),
 		func(c *conf.Config) { c.Visitors = append(c.Visitors, &celTyped{}) },
 	}
+}
+
+// celHasValue is CEL's has() of a field without presence: whether its value
+// is not the default one. -0.0 counts as set, as it does in protobuf.
+func celHasValue(p ...any) (any, error) {
+	v := reflect.ValueOf(p[0])
+	switch v.Kind() {
+	case reflect.Invalid:
+		return false, nil
+	case reflect.Slice, reflect.Map, reflect.String:
+		return v.Len() > 0, nil
+	case reflect.Float32, reflect.Float64:
+		return math.Float64bits(v.Float()) != 0, nil
+	}
+	return !v.IsZero(), nil
+}
+
+// celDivide divides as CEL does: integers truncated, failing on a zero
+// divisor and on overflow, doubles as IEEE 754 does. An int that isn't
+// negative divides with a uint, as it can be a uint literal that
+// celUintLiterals stripped, or a len() that celCalls took out of uint().
+func celDivide(p ...any) (any, error) {
+	a, b := p[0], p[1]
+	if i, ok := a.(int); ok && i >= 0 && isUint(b) {
+		a = uint(i)
+	}
+	if i, ok := b.(int); ok && i >= 0 && isUint(a) {
+		b = uint(i)
+	}
+	switch a := a.(type) {
+	case int:
+		b, ok := b.(int)
+		switch {
+		case !ok:
+		case b == 0:
+			return nil, errors.New("division by zero")
+		case a == math.MinInt && b == -1:
+			return nil, errors.New("integer overflow")
+		default:
+			return a / b, nil
+		}
+	case uint:
+		b, ok := b.(uint)
+		switch {
+		case !ok:
+		case b == 0:
+			return nil, errors.New("division by zero")
+		default:
+			return a / b, nil
+		}
+	case float64:
+		if b, ok := b.(float64); ok {
+			return a / b, nil
+		}
+	}
+	return nil, fmt.Errorf("no such overload: %T / %T", p[0], p[1])
+}
+
+func isUint(v any) bool {
+	_, ok := v.(uint)
+	return ok
 }
 
 // celFunctions are the Protovalidate CEL functions provet offers to Expr as
@@ -40,7 +120,6 @@ var celOperators = map[string]bool{"startsWith": true, "endsWith": true, "contai
 //	x.isEmail(a)            isEmail(x, a)
 //	x.startsWith(y)         x startsWith y (also endsWith, contains, matches)
 //	x.size(), size(x)       len(x)
-//	has(x.f)                x.f != nil
 //	uint(2), uint(len(x))   2, len(x)
 //	'a %s'.format([x])      'a ' + string(x)
 //
@@ -61,8 +140,6 @@ func (celCalls) Visit(node *ast.Node) {
 		}
 		arg := call.Arguments[0]
 		switch callee.Value {
-		case "has":
-			ast.Patch(node, &ast.BinaryNode{Operator: "!=", Left: arg, Right: &ast.NilNode{}})
 		case "size":
 			ast.Patch(node, &ast.BuiltinNode{Name: "len", Arguments: []ast.Node{arg}})
 		case "uint":
@@ -165,6 +242,11 @@ func celFormat(format string, args []ast.Node) (ast.Node, bool) {
 //	int(timestamp)         timestamp.Unix()
 //	string(bytes)          bytesToString(bytes)
 //	string(x)              string(x), or a compilation error
+//	i / j, u / 2           celDivideInt(i, j), celDivideUint(u, 2)
+//	x / y                  celDivide(x, y), when x or y has no static type
+//	u ?? 0                 u ?? uint(0)
+//	has(m.k)               'k' in m, for maps
+//	has(x.f)               x.f != nil, for messages, or a compilation error
 //
 // CEL macros iterate the elements of lists and the keys of maps, which is
 // why maps are wrapped in keys(). The loop variable becomes # unless a
@@ -177,6 +259,16 @@ func celFormat(format string, args []ast.Node) (ast.Node, bool) {
 // string(x), which also stands for the %s of format, is kept where Expr's
 // string() formats x as CEL does and fails to compile elsewhere, rather
 // than give a different text.
+//
+// Expr's / divides integers as floats, so it becomes a call that divides
+// them as CEL does. The 2 in u / 2 is CEL's 2u, which celUintLiterals
+// stripped. ?? defaults, which celDefaults inserts, give an unsigned
+// value an unsigned default, so the result keeps its type.
+//
+// celDefaults rewrites has() where the descriptors tell the field; what is
+// left is rewritten here if its type alone tells CEL's result: a key of a
+// map, or a message field, which always has presence. Other fields, whose
+// presence the types don't tell, fail to compile.
 //
 // Expr type checks the tree before each pass, but not the arguments of a
 // call it can't resolve, such as a CEL macro: the loop variables and
@@ -214,9 +306,18 @@ func (v *celTyped) Visit(node *ast.Node) {
 	case *ast.CallNode:
 		if m, ok := celMacroOf(n); ok {
 			v.macro(node, m)
+		} else if id, ok := n.Callee.(*ast.IdentifierNode); ok && id.Value == "has" && len(n.Arguments) == 1 {
+			v.has(node, n.Arguments[0])
 		}
 	case *ast.BuiltinNode:
 		v.conversion(node, n)
+	case *ast.BinaryNode:
+		switch n.Operator {
+		case "/":
+			v.divide(node, n)
+		case "??":
+			v.unsignedDefault(n)
+		}
 	}
 }
 
@@ -483,6 +584,109 @@ func celFormatsAsExpr(t reflect.Type) bool {
 	return false
 }
 
+type celNumber int
+
+const (
+	celNotNumber celNumber = iota
+	celSigned
+	celUnsigned
+	celFloat
+	celDynamic
+)
+
+// celNumberOf tells what number n is from the type the checker gave it.
+func celNumberOf(n ast.Node) celNumber {
+	nt := n.Nature()
+	switch {
+	case nt.Nil:
+		return celNotNumber
+	case nt.Type == nil || nt.Kind == reflect.Interface:
+		return celDynamic
+	case nt.Type.PkgPath() != "":
+		// time.Duration is an int64.
+		return celNotNumber
+	}
+	switch nt.Kind {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return celSigned
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return celUnsigned
+	case reflect.Float32, reflect.Float64:
+		return celFloat
+	}
+	return celNotNumber
+}
+
+func (v *celTyped) divide(node *ast.Node, b *ast.BinaryNode) {
+	if !v.typed(b.Left) || !v.typed(b.Right) {
+		return
+	}
+	var name string
+	switch l, r := celNumberOf(b.Left), celNumberOf(b.Right); {
+	case l == celSigned && r == celSigned:
+		name = "celDivideInt"
+	case l == celUnsigned && (r == celUnsigned || celNonNegative(b.Right)), r == celUnsigned && celNonNegative(b.Left):
+		name = "celDivideUint"
+	case l == celFloat || r == celFloat || l == celNotNumber || r == celNotNumber:
+		return
+	case l == celDynamic || r == celDynamic:
+		name = "celDivide"
+	default:
+		// Expr has no builtin by this name, so the type check reports it.
+		ast.Patch(node, &ast.BuiltinNode{Name: "CEL division of an int and a uint", Arguments: []ast.Node{b.Left, b.Right}})
+		v.changed = true
+		return
+	}
+	ast.Patch(node, &ast.CallNode{Callee: &ast.IdentifierNode{Value: name}, Arguments: []ast.Node{b.Left, b.Right}})
+	v.changed = true
+}
+
+func (v *celTyped) unsignedDefault(b *ast.BinaryNode) {
+	lit, ok := b.Right.(*ast.IntegerNode)
+	if !ok || !v.typed(b.Left) || celNumberOf(b.Left) != celUnsigned {
+		return
+	}
+	ast.Patch(&b.Right, &ast.ConstantNode{Value: uint(lit.Value)})
+	v.changed = true
+}
+
+func (v *celTyped) has(node *ast.Node, arg ast.Node) {
+	m, ok := arg.(*ast.MemberNode)
+	if !ok || !celSelect(m) {
+		ast.Patch(node, &ast.BuiltinNode{Name: "CEL has() of something other than a field", Arguments: []ast.Node{arg}})
+		v.changed = true
+		return
+	}
+	if !v.typed(m.Node) {
+		return
+	}
+	base := m.Node.Nature()
+	if base.Kind == reflect.Map && !base.Strict {
+		ast.Patch(node, &ast.BinaryNode{Operator: "in", Left: m.Property, Right: m.Node})
+		v.changed = true
+		return
+	}
+	if !v.typed(m) {
+		return
+	}
+	switch field := m.Nature(); {
+	case base.Strict && (field.Kind == reflect.Map && field.Strict || field.Type == timeType || field.Type == durationType):
+		ast.Patch(node, &ast.BinaryNode{Operator: "!=", Left: m, Right: &ast.NilNode{}})
+	default:
+		ast.Patch(node, &ast.BuiltinNode{Name: fmt.Sprintf("CEL has() of %s, whose presence its type doesn't tell", m), Arguments: []ast.Node{arg}})
+	}
+	v.changed = true
+}
+
+var durationType = reflect.TypeFor[time.Duration]()
+
+// celSelect reports whether m selects a field with a dot, as in x.f, which
+// the parser gives the location of the property.
+func celSelect(m *ast.MemberNode) bool {
+	p, ok := m.Property.(*ast.StringNode)
+	return ok && !m.Method && !m.Optional && p.Location() == m.Location()
+}
+
 // celUintLiterals drops the u suffix of CEL unsigned integer literals such
 // as 2u or 0xFFu, which Expr can't parse, outside string literals. Expr
 // compares and combines int and uint values, so they keep their meaning in
@@ -542,4 +746,313 @@ func celStringEnd(src string, i int, raw bool) int {
 		}
 	}
 	return len(src)
+}
+
+// celValue is what the descriptors tell of a value a CEL expression reads:
+// a message, whose fields it reads, or the value of the field fd, or of
+// one of its items when item is set. unset is set when provet reads it as
+// nil where CEL reads a default: the field has presence, or is read
+// through one that has.
+type celValue struct {
+	md    protoreflect.MessageDescriptor
+	fd    protoreflect.FieldDescriptor
+	item  bool
+	unset bool
+}
+
+// celRoots are the variables of a rule whose types the descriptors tell.
+type celRoots map[string]celValue
+
+// celOpaque are the message types provet converts to values other than
+// maps of their fields: CEL doesn't read their fields either.
+var celOpaque = map[protoreflect.FullName]bool{
+	"google.protobuf.Any": true, "google.protobuf.Duration": true, "google.protobuf.Timestamp": true,
+	"google.protobuf.Struct": true, "google.protobuf.Value": true, "google.protobuf.ListValue": true,
+	"google.protobuf.BoolValue": true, "google.protobuf.BytesValue": true, "google.protobuf.StringValue": true,
+	"google.protobuf.DoubleValue": true, "google.protobuf.FloatValue": true, "google.protobuf.Int32Value": true,
+	"google.protobuf.Int64Value": true, "google.protobuf.UInt32Value": true, "google.protobuf.UInt64Value": true,
+}
+
+func celMessage(md protoreflect.MessageDescriptor) celValue {
+	return celValue{md: md}
+}
+
+func celField(fd protoreflect.FieldDescriptor, item, unset bool) celValue {
+	v := celValue{fd: fd, item: item, unset: unset}
+	if m := fd.Message(); m != nil && (item || !fd.IsList() && !fd.IsMap()) && !celOpaque[m.FullName()] {
+		v.md = m
+	}
+	return v
+}
+
+func (v celValue) list() bool {
+	return v.fd != nil && v.fd.IsList() && !v.item
+}
+
+func (v celValue) isMap() bool {
+	return v.fd != nil && v.fd.IsMap() && !v.item
+}
+
+// field returns the value of the field name of v, a message.
+func (v celValue) field(name string) (celValue, bool) {
+	if v.md == nil {
+		return celValue{}, false
+	}
+	fd := v.md.Fields().ByName(protoreflect.Name(name))
+	if fd == nil {
+		return celValue{}, false
+	}
+	return celField(fd, false, v.unset || fd.HasPresence()), true
+}
+
+// celDefault returns an Expr literal of what CEL reads for v, a field, when
+// it is unset. It reports false for messages, well-known types included,
+// and for the defaults no literal gives.
+func celDefault(v celValue) (string, bool) {
+	switch {
+	case v.list():
+		return "[]", true
+	case v.isMap():
+		return "{}", true
+	case v.fd.Message() != nil:
+		return "", false
+	}
+	d := v.fd.Default()
+	switch v.fd.Kind() {
+	case protoreflect.BoolKind:
+		return strconv.FormatBool(d.Bool()), true
+	case protoreflect.EnumKind:
+		return strconv.Itoa(int(d.Enum())), true
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		return strconv.FormatInt(d.Int(), 10), d.Int() != math.MinInt64
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind, protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		return strconv.FormatUint(d.Uint(), 10), d.Uint() <= math.MaxInt64
+	case protoreflect.FloatKind, protoreflect.DoubleKind:
+		f := d.Float()
+		s := strconv.FormatFloat(f, 'g', -1, 64)
+		if !strings.ContainsAny(s, ".e") {
+			s += ".0"
+		}
+		return s, !math.IsNaN(f) && !math.IsInf(f, 0)
+	case protoreflect.StringKind:
+		return strconv.Quote(d.String()), true
+	case protoreflect.BytesKind:
+		return "b" + strconv.Quote(string(d.Bytes())), true
+	}
+	return "", false
+}
+
+// celDefaults rewrites in src what CEL reads differently from provet, as
+// the descriptors tell, where it reads fields of the variables of roots,
+// or of the loop variables of macros over them:
+//
+//	this.c          (this.c ?? 0)             c has presence
+//	this.e.a        (this.e?.a ?? 0)          e is a message, which has presence
+//	has(this.c)     (this.c != nil)           c has presence
+//	has(this.a)     celHasValue(this.a)       a has none: a scalar, list or map
+//	has(this.m.k)   ("k" in this.m)           m is a map
+//
+// CEL reads an unset field as its default value, where provet reads nil
+// and rejects the expression unless it guards it. Messages, well-known
+// types included, are left nil: fields read through them get defaults,
+// and provet rejects other uses but comparisons. Wrappers, Value and Any
+// read as null in CEL too. provet populates fields without presence, so
+// has() can't compare them with nil: they are set when not empty or zero.
+//
+// It returns src unchanged if Expr can't parse it. celTyped rewrites the
+// has() calls left.
+func celDefaults(src string, roots celRoots) string {
+	if len(roots) == 0 {
+		return src
+	}
+	tree, err := parser.Parse(src)
+	if err != nil {
+		return src
+	}
+	d := &celDefaulter{src: []rune(src)}
+	d.walk(tree.Node, roots)
+	slices.SortFunc(d.edits, func(a, b celEdit) int { return cmp.Compare(a.from, b.from) })
+	var out strings.Builder
+	last := 0
+	for _, e := range d.edits {
+		if e.from < last {
+			return src
+		}
+		out.WriteString(string(d.src[last:e.from]))
+		out.WriteString(e.text)
+		last = e.to
+	}
+	out.WriteString(string(d.src[last:]))
+	return out.String()
+}
+
+type celDefaulter struct {
+	src   []rune
+	edits []celEdit
+}
+
+// celEdit replaces the runes [from, to) of the source with text.
+type celEdit struct {
+	from, to int
+	text     string
+}
+
+func (d *celDefaulter) walk(n ast.Node, scope celRoots) {
+	switch n := n.(type) {
+	case *ast.MemberNode:
+		if d.read(n, scope) {
+			return
+		}
+	case *ast.CallNode:
+		if id, ok := n.Callee.(*ast.IdentifierNode); ok && id.Value == "has" && len(n.Arguments) == 1 && d.has(id, n.Arguments[0], scope) {
+			return
+		}
+		if m, ok := celMacroOf(n); ok {
+			d.walk(m.rng, scope)
+			inner := maps.Clone(scope)
+			delete(inner, m.loopVar)
+			if c, ok := d.chain(m.rng, scope); ok {
+				switch {
+				case c.v.list():
+					inner[m.loopVar] = celField(c.v.fd, true, false)
+				case c.v.isMap():
+					inner[m.loopVar] = celField(c.v.fd.MapKey(), false, false)
+				}
+			}
+			for _, arg := range m.args {
+				d.walk(arg, inner)
+			}
+			return
+		}
+		d.walk(n.Callee, scope)
+		for _, arg := range n.Arguments {
+			d.walk(arg, scope)
+		}
+		return
+	}
+	for _, child := range celChildren(n) {
+		d.walk(*child, scope)
+	}
+}
+
+// celChain is a read of fields from a variable, as in x.f.g, with ?. where
+// it reads through fields that can be unset (changed is then set).
+type celChain struct {
+	text     string
+	from, to int
+	v        celValue
+	changed  bool
+}
+
+func (d *celDefaulter) chain(n ast.Node, scope celRoots) (celChain, bool) {
+	switch n := n.(type) {
+	case *ast.IdentifierNode:
+		v, ok := scope[n.Value]
+		loc := n.Location()
+		return celChain{text: n.Value, from: loc.From, to: loc.To, v: v}, ok
+	case *ast.MemberNode:
+		if !celSelect(n) {
+			return celChain{}, false
+		}
+		c, ok := d.chain(n.Node, scope)
+		if !ok {
+			return c, false
+		}
+		name := n.Property.(*ast.StringNode).Value
+		v, ok := c.v.field(name)
+		if !ok {
+			return c, false
+		}
+		sep := "."
+		if c.v.unset {
+			sep, c.changed = "?.", true
+		}
+		c.text += sep + name
+		c.to, c.v = n.Location().To, v
+		return c, true
+	}
+	return celChain{}, false
+}
+
+// read rewrites n if it reads fields from a variable, and reports whether
+// it does.
+func (d *celDefaulter) read(n *ast.MemberNode, scope celRoots) bool {
+	c, ok := d.chain(n, scope)
+	if !ok {
+		return false
+	}
+	if c.v.unset {
+		if def, ok := celDefault(c.v); ok {
+			c.text, c.changed = "("+c.text+" ?? "+def+")", true
+		}
+	}
+	if c.changed {
+		d.edits = append(d.edits, celEdit{from: c.from, to: c.to, text: c.text})
+	}
+	return true
+}
+
+// has rewrites the call has(arg) if arg is a field the descriptors tell,
+// and reports whether it does.
+func (d *celDefaulter) has(callee *ast.IdentifierNode, arg ast.Node, scope celRoots) bool {
+	m, ok := arg.(*ast.MemberNode)
+	if !ok || !celSelect(m) {
+		return false
+	}
+	c, ok := d.chain(m.Node, scope)
+	if !ok {
+		return false
+	}
+	end, ok := d.closingParen(m.Location().To)
+	if !ok {
+		return false
+	}
+	name := m.Property.(*ast.StringNode).Value
+	var text string
+	switch {
+	case c.v.md != nil:
+		v, ok := c.v.field(name)
+		if !ok {
+			return false
+		}
+		read := c.text + "." + name
+		if c.v.unset {
+			read = c.text + "?." + name
+		}
+		if v.fd.HasPresence() {
+			text = "(" + read + " != nil)"
+			break
+		}
+		if c.v.unset {
+			def, _ := celDefault(v)
+			read += " ?? " + def
+		}
+		text = "celHasValue(" + read + ")"
+	case c.v.isMap():
+		m := c.text
+		if c.v.unset {
+			m = "(" + m + " ?? {})"
+		}
+		text = "(" + strconv.Quote(name) + " in " + m + ")"
+	default:
+		return false
+	}
+	d.edits = append(d.edits, celEdit{from: callee.Location().From, to: end, text: text})
+	return true
+}
+
+// closingParen returns the index after the ')' that follows the source at
+// i, past whitespace.
+func (d *celDefaulter) closingParen(i int) (int, bool) {
+	for ; i < len(d.src); i++ {
+		switch d.src[i] {
+		case ' ', '\t', '\n', '\r':
+		case ')':
+			return i + 1, true
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
 }

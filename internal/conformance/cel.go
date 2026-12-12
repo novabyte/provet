@@ -4,66 +4,85 @@
 package main
 
 import (
+	"fmt"
+
 	"buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	provetpbv1 "github.com/novabyte/provet/provetpb/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 // migrate moves the CEL rules in a descriptor set into provet.v1 options.
-// Expressions keep their CEL syntax, save for what Expr can't parse (see
-// celUintLiterals); celPatches translates the rest when provet compiles
-// them.
-func migrate(set *descriptorpb.FileDescriptorSet) {
+// files holds the set's descriptors, which tell the types of the fields
+// rules read. Expressions keep their CEL syntax, save for what Expr can't
+// parse (see celUintLiterals) and what depends on the descriptors (see
+// celDefaults); celPatches translates the rest when provet compiles them.
+func migrate(set *descriptorpb.FileDescriptorSet, files *protoregistry.Files) error {
 	for _, file := range set.GetFile() {
-		for _, msg := range file.GetMessageType() {
-			migrateMessage(msg)
+		fd, err := files.FindFileByPath(file.GetName())
+		if err != nil {
+			return err
 		}
-		for _, ext := range file.GetExtension() {
-			migratePredefined(ext)
+		for i, msg := range file.GetMessageType() {
+			migrateMessage(msg, fd.Messages().Get(i))
+		}
+		for i, ext := range file.GetExtension() {
+			migratePredefined(ext, fd.Extensions().Get(i))
 		}
 	}
+	return nil
 }
 
-func migrateMessage(msg *descriptorpb.DescriptorProto) {
+func migrateMessage(msg *descriptorpb.DescriptorProto, md protoreflect.MessageDescriptor) {
 	if opts := msg.GetOptions(); opts != nil && proto.HasExtension(opts, validate.E_Message) {
 		rules := proto.GetExtension(opts, validate.E_Message).(*validate.MessageRules)
 		if len(rules.GetCel()) > 0 || len(rules.GetCelExpression()) > 0 {
-			proto.SetExtension(opts, provetpbv1.E_Message, &provetpbv1.MessageRules{Expr: exprRules(rules.GetCel()), Expression: expressions(rules.GetCelExpression())})
+			this := celRoots{"this": celMessage(md)}
+			proto.SetExtension(opts, provetpbv1.E_Message, &provetpbv1.MessageRules{Expr: exprRules(rules.GetCel(), this), Expression: expressions(rules.GetCelExpression())})
 			rules.Cel, rules.CelExpression = nil, nil
 			proto.SetExtension(opts, validate.E_Message, rules)
 		}
 	}
-	for _, field := range msg.GetField() {
+	for i, field := range msg.GetField() {
 		if opts := field.GetOptions(); opts != nil && proto.HasExtension(opts, validate.E_Field) {
 			rules := proto.GetExtension(opts, validate.E_Field).(*validate.FieldRules)
-			if exprs := fieldRules(rules); exprs != nil {
+			fd := md.Fields().Get(i)
+			if exprs := fieldRules(rules, fd, celRoots{"this": celField(fd, false, false)}); exprs != nil {
 				proto.SetExtension(opts, provetpbv1.E_Field, exprs)
 				proto.SetExtension(opts, validate.E_Field, rules)
 			}
 		}
 	}
-	for _, ext := range msg.GetExtension() {
-		migratePredefined(ext)
+	for i, ext := range msg.GetExtension() {
+		migratePredefined(ext, md.Extensions().Get(i))
 	}
-	for _, nested := range msg.GetNestedType() {
-		migrateMessage(nested)
+	for i, nested := range msg.GetNestedType() {
+		migrateMessage(nested, md.Messages().Get(i))
 	}
 }
 
 // fieldRules moves the CEL rules out of rules, including those of list items
-// and map entries.
-func fieldRules(rules *validate.FieldRules) *provetpbv1.FieldRules {
+// and map entries. this is the value of fd the rules apply to.
+func fieldRules(rules *validate.FieldRules, fd protoreflect.FieldDescriptor, this celRoots) *provetpbv1.FieldRules {
 	if rules == nil {
 		return nil
 	}
+	var items, keys, values celRoots
+	switch {
+	case fd.IsList():
+		items = celRoots{"this": celField(fd, true, false)}
+	case fd.IsMap():
+		keys = celRoots{"this": celField(fd.MapKey(), false, false)}
+		values = celRoots{"this": celField(fd.MapValue(), false, false)}
+	}
 	out := &provetpbv1.FieldRules{
-		Expr:       exprRules(rules.GetCel()),
+		Expr:       exprRules(rules.GetCel(), this),
 		Expression: expressions(rules.GetCelExpression()),
-		Items:      fieldRules(rules.GetRepeated().GetItems()),
-		Keys:       fieldRules(rules.GetMap().GetKeys()),
-		Values:     fieldRules(rules.GetMap().GetValues()),
+		Items:      fieldRules(rules.GetRepeated().GetItems(), fd, items),
+		Keys:       fieldRules(rules.GetMap().GetKeys(), fd, keys),
+		Values:     fieldRules(rules.GetMap().GetValues(), fd, values),
 	}
 	rules.Cel, rules.CelExpression = nil, nil
 	if out.Expr == nil && out.Expression == nil && out.Items == nil && out.Keys == nil && out.Values == nil {
@@ -72,7 +91,7 @@ func fieldRules(rules *validate.FieldRules) *provetpbv1.FieldRules {
 	return out
 }
 
-func migratePredefined(ext *descriptorpb.FieldDescriptorProto) {
+func migratePredefined(ext *descriptorpb.FieldDescriptorProto, xd protoreflect.ExtensionDescriptor) {
 	opts := ext.GetOptions()
 	if opts == nil || !proto.HasExtension(opts, validate.E_Predefined) {
 		return
@@ -81,20 +100,30 @@ func migratePredefined(ext *descriptorpb.FieldDescriptorProto) {
 	if len(rules.GetCel()) == 0 {
 		return
 	}
-	proto.SetExtension(opts, provetpbv1.E_Predefined, &provetpbv1.PredefinedRules{Expr: exprRules(rules.GetCel())})
+	// The type of `this` depends on the field the rule is used on.
+	roots := celRoots{"rule": celField(xd, false, false), "rules": celMessage(xd.ContainingMessage())}
+	proto.SetExtension(opts, provetpbv1.E_Predefined, &provetpbv1.PredefinedRules{Expr: exprRules(rules.GetCel(), roots)})
 	rules.Cel = nil
 	proto.SetExtension(opts, validate.E_Predefined, rules)
 }
 
-func exprRules(in []*validate.Rule) []*provetpbv1.Rule {
+func exprRules(in []*validate.Rule, roots celRoots) []*provetpbv1.Rule {
 	out := make([]*provetpbv1.Rule, len(in))
 	for i, r := range in {
-		out[i] = &provetpbv1.Rule{Id: r.GetId(), Message: r.GetMessage(), Expression: celUintLiterals(r.GetExpression())}
+		src := celDefaults(celUintLiterals(r.GetExpression()), roots)
+		message := r.GetMessage()
+		if message == "" && src != r.GetExpression() {
+			// Otherwise provet's message for false would quote the
+			// translated expression, not the rule's.
+			message = fmt.Sprintf("%q returned false", r.GetExpression())
+		}
+		out[i] = &provetpbv1.Rule{Id: r.GetId(), Message: message, Expression: src}
 	}
 	return out
 }
 
-// expressions converts cel_expression rules, keeping nil for none.
+// expressions converts cel_expression rules, keeping nil for none. Their
+// expressions are their IDs, so celDefaults leaves them alone.
 func expressions(in []string) []string {
 	if in == nil {
 		return nil

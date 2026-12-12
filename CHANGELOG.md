@@ -6,9 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- CI runs the tests on macOS and Windows, and nightly with the latest Expr release.
+
+### Changed
+
+- **Breaking:** `isNan` and `isInf` need float arguments, and the version of `isIp` and `isIpPrefix` and the sign of `isInf` need a signed int, checked when the rule compiles rather than failing or being ignored when it runs. Convert with `float()` or `int()`; integer literals such as `isInf(1)` still work.
+- **Breaking:** Results of `WithFunction` functions whose return type can hold nil (interfaces, pointers, maps, slices, ...) must be handled like unset fields: compare them, use `??`, or bind them with `let` and check them first.
+- **Breaking:** `unique` compares items as CEL does: numbers by value (`[1, 1.0]` isn't unique), bytes never equal to strings, and NaN equal to nothing.
+- **Breaking:** Custom rules fail to compile where Go's `int` is narrower than 64 bits. Standard rules are unaffected.
+- **Breaking:** `FieldMaskFilter` ignores empty paths, so `FieldMaskFilter("")` checks everything instead of nothing.
+- **Breaking:** With `WithStrictTime`, a malformed Timestamp or Duration reports only `timestamp.valid` or `duration.valid`, not also its field's other rules.
+- `unique` accepts lists of any type, such as `split(s, ',')` and `1..3`.
+- `WithMaxRuleIterations` also counts the items that builtins and operators walk inside predicates, such as `# in this.ids`. A rule close to its limit may now exceed it.
+- Rules too costly to analyze, such as deeply nested `reduce` calls, fail to compile instead of taking exponential time.
+- Operators the rule analysis doesn't know, such as those of a newer Expr, are a compilation error, like unknown builtins.
+- Predicates over `values(m)` of a map of messages don't need nil checks.
+- Faster validation: maps are sorted by key only when an entry fails, with the same results; field rules on lists and maps of messages convert only the fields they read; and `repeated.unique` returns early on lists of fewer than two items.
+- The conformance runner translates CEL's `has()`, default values and integer division, so only one custom-rule case, which uses `dyn()`, is still expected to fail.
+
 ### Fixed
 
-- The README and package doc name the BSR module of the `provet.v1` options correctly, `buf.build/provet/provet`. Those of v0.9.0 name `buf.build/novabyte/provet`, which doesn't exist.
+- The README and package doc named the BSR module `buf.build/novabyte/provet`, which doesn't exist; it is `buf.build/provet/provet`.
+- Some rules compiled but could fail at run time on unset or null values, such as `(this.e ?? {}).a > 0`, `m[#]` over `keys(m)` of a `Struct`, or `this.lv != nil && len(this.lv) > 0` on a `ListValue`. They now fail to compile, or run.
+- Validation checks the context between the custom rules of a field or message, as documented.
+- `Validate` panicked on `repeated` rules such as `min_items` of repeated wrapper fields like `repeated google.protobuf.Int32Value`. They now apply, and `repeated.unique` on them is a compilation error.
+- `ToProto` on a nil `*ValidationError`, and nil messages given to `WithMessages` or `WithMessageDescriptors`, no longer panic.
+- Docs: `bitshl` drops the bits it shifts out, like Go's `<<`, rather than failing; and for message rules, `Violation.Field` and `RuntimeError.Field` hold the path to the message, empty only for the validated message itself.
 
 ## [0.9.0] - 2026-12-11
 

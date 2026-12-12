@@ -30,45 +30,81 @@ import (
 // expressions can't call them, as compile rejects names starting with $
 // before it patches.
 func builtinFunctions() []expr.Option {
-	str := func(p []any, i int) string { return p[i].(string) }
-	opts := []expr.Option{
-		expr.Function("isEmail", func(p ...any) (any, error) { return isEmail(str(p, 0)), nil }, new(func(string) bool)),
-		expr.Function("isHostname", func(p ...any) (any, error) { return isHostname(str(p, 0)), nil }, new(func(string) bool)),
-		expr.Function("isUri", func(p ...any) (any, error) { return isURI(str(p, 0)), nil }, new(func(string) bool)),
-		expr.Function("isUriRef", func(p ...any) (any, error) { return isURIRef(str(p, 0)), nil }, new(func(string) bool)),
-		expr.Function("isIp", func(p ...any) (any, error) {
-			version := 0
-			if len(p) > 1 {
-				version = p[1].(int)
+	str := func(name string, fn func(string) bool) expr.Option {
+		return expr.Function(name, func(p ...any) (any, error) {
+			s, err := arg[string](name, p, 0, "a string")
+			if err != nil {
+				return nil, err
 			}
-			return isIP(str(p, 0), version), nil
+			return fn(s), nil
+		}, new(func(string) bool))
+	}
+	opts := []expr.Option{
+		str("isEmail", isEmail),
+		str("isHostname", isHostname),
+		str("isUri", isURI),
+		str("isUriRef", isURIRef),
+		expr.Function("isIp", func(p ...any) (any, error) {
+			s, err := arg[string]("isIp", p, 0, "a string")
+			version := 0
+			if err == nil && len(p) > 1 {
+				version, err = arg[int]("isIp", p, 1, "an int")
+			}
+			if err != nil {
+				return nil, err
+			}
+			return isIP(s, version), nil
 		}, new(func(string) bool), new(func(string, int) bool)),
 		expr.Function("isIpPrefix", func(p ...any) (any, error) {
+			s, err := arg[string]("isIpPrefix", p, 0, "a string")
 			version, strict := 0, false
-			for _, arg := range p[1:] {
-				switch arg := arg.(type) {
-				case int:
-					version = arg
-				case bool:
-					strict = arg
+			for i := 1; i < len(p) && err == nil; i++ {
+				if b, ok := p[i].(bool); ok {
+					strict = b
+				} else {
+					version, err = arg[int]("isIpPrefix", p, i, "an int or a bool")
 				}
 			}
-			return isIPPrefix(str(p, 0), version, strict), nil
+			if err != nil {
+				return nil, err
+			}
+			return isIPPrefix(s, version, strict), nil
 		}, new(func(string) bool), new(func(string, int) bool), new(func(string, bool) bool), new(func(string, int, bool) bool)),
 		expr.Function("isHostAndPort", func(p ...any) (any, error) {
-			return isHostAndPort(str(p, 0), p[1].(bool)), nil
-		}, new(func(string, bool) bool)),
-		expr.Function("isNan", func(p ...any) (any, error) { return math.IsNaN(p[0].(float64)), nil }, new(func(float64) bool)),
-		expr.Function("isInf", func(p ...any) (any, error) {
-			sign := 0
-			if len(p) > 1 {
-				sign = p[1].(int)
+			s, err := arg[string]("isHostAndPort", p, 0, "a string")
+			var port bool
+			if err == nil {
+				port, err = arg[bool]("isHostAndPort", p, 1, "a bool")
 			}
-			return math.IsInf(p[0].(float64), sign), nil
+			if err != nil {
+				return nil, err
+			}
+			return isHostAndPort(s, port), nil
+		}, new(func(string, bool) bool)),
+		expr.Function("isNan", func(p ...any) (any, error) {
+			f, err := arg[float64]("isNan", p, 0, "a float")
+			if err != nil {
+				return nil, err
+			}
+			return math.IsNaN(f), nil
+		}, new(func(float64) bool)),
+		expr.Function("isInf", func(p ...any) (any, error) {
+			f, err := arg[float64]("isInf", p, 0, "a float")
+			sign := 0
+			if err == nil && len(p) > 1 {
+				sign, err = arg[int]("isInf", p, 1, "an int")
+			}
+			if err != nil {
+				return nil, err
+			}
+			return math.IsInf(f, sign), nil
 		}, new(func(float64) bool), new(func(float64, int) bool)),
-		expr.Function("unique", func(p ...any) (any, error) { return uniqueValues(p[0].([]any)) }, new(func([]any) bool)),
+		expr.Function("unique", func(p ...any) (any, error) { return uniqueValues(p[0]) }, new(func(any) bool)),
 		expr.Function("bytesToString", func(p ...any) (any, error) {
-			b := p[0].([]byte)
+			b, err := arg[[]byte]("bytesToString", p, 0, "bytes")
+			if err != nil {
+				return nil, err
+			}
 			if !utf8.Valid(b) {
 				return nil, errors.New("bytesToString: invalid UTF-8")
 			}
@@ -112,26 +148,72 @@ func (utcDates) Visit(node *ast.Node) {
 // Expr passes to functions that take a context.Context first.
 const ctxVar = "$ctx"
 
-func uniqueValues(list []any) (bool, error) {
-	seen := make(map[any]struct{}, len(list))
-	for _, v := range list {
-		switch item := v.(type) {
-		case []byte:
-			v = string(item)
-		case uint:
-			if item <= math.MaxInt {
-				v = int(item)
+// arg returns argument i of the function fn, which takes want there. The
+// checker only lets values of unknown type, such as those of
+// google.protobuf.Value, be of another type.
+func arg[T any](fn string, p []any, i int, want string) (T, error) {
+	v, ok := p[i].(T)
+	if !ok {
+		got := "nil"
+		if p[i] != nil {
+			got = fmt.Sprintf("%T", p[i])
+		}
+		return v, fmt.Errorf("%s: argument %d is %s, wanted %s", fn, i+1, got, want)
+	}
+	return v, nil
+}
+
+// uniqueValues reports whether the items of list differ, comparing them as
+// CEL does: integers and floats as numbers, NaN equal to nothing, and bytes
+// never equal to strings.
+func uniqueValues(list any) (bool, error) {
+	switch list := list.(type) {
+	case []any:
+		var seen uniqSet
+		for _, v := range list {
+			if dup, err := seen.addUnique(v, len(list)); dup || err != nil {
+				return false, err
 			}
-		case string, int, float64, bool:
-		default:
-			return false, fmt.Errorf("unique can't compare items of type %T; it takes ints, uints, floats, strings, bytes and bools", v)
 		}
-		if _, ok := seen[v]; ok {
-			return false, nil
+		return true, nil
+	case []string:
+		seen := make(map[string]struct{}, len(list))
+		for _, s := range list {
+			if !insert(&seen, s, 0) {
+				return false, nil
+			}
 		}
-		seen[v] = struct{}{}
+		return true, nil
+	case []int:
+		seen := make(map[int]struct{}, len(list))
+		for _, n := range list {
+			if !insert(&seen, n, 0) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	rv := reflect.ValueOf(list)
+	if k := rv.Kind(); k != reflect.Slice && k != reflect.Array || rv.Type() == reflect.TypeFor[[]byte]() {
+		return false, fmt.Errorf("unique takes a list, not %T", list)
+	}
+	var seen uniqSet
+	for i := range rv.Len() {
+		if dup, err := seen.addUnique(rv.Index(i).Interface(), rv.Len()); dup || err != nil {
+			return false, err
+		}
 	}
 	return true, nil
+}
+
+// addUnique adds v, an item of unique, to s, and reports whether s held an
+// item equal to it. size is the number of items, to size the sets.
+func (s *uniqSet) addUnique(v any, size int) (dup bool, err error) {
+	switch v.(type) {
+	case string, []byte, bool, float64, float32, int, uint, int64, int32, int16, int8, uint64, uint32, uint16, uint8:
+		return !s.add(v, size), nil
+	}
+	return false, fmt.Errorf("unique can't compare items of type %T; it takes ints, uints, floats, strings, bytes and bools", v)
 }
 
 var (
@@ -485,7 +567,9 @@ func negate(v any) any {
 // bitFuncs replace Expr's bit builtins where they can meet unsigned
 // integers. They work on the bits of integers as Expr's do, but read
 // unsigned integers as numbers, and fail on results int can't hold instead
-// of wrapping around.
+// of wrapping around. bitshl drops the bits it shifts out of an int, as
+// Go's << and Expr's bitshl do: it only fails on unsigned values above
+// 2^63-1, which an int can't hold.
 var bitFuncs = map[string]func(a, b any) any{
 	"bitand":  bitLogic("bitand", func(x, y uint64) uint64 { return x & y }),
 	"bitor":   bitLogic("bitor", func(x, y uint64) uint64 { return x | y }),

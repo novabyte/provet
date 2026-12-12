@@ -30,7 +30,7 @@ Provet requires Go 1.26 or later.
    go get github.com/novabyte/provet
    ```
 
-   Provet implements the `buf.validate` schema at BSR commit `474a40234d2e` (`buf.build/bufbuild/protovalidate`), checked with the Protovalidate v1.2.0 conformance suite. Custom rules assume a 64-bit platform: on 32-bit ones, 64-bit integer fields wrap when converted for Expr.
+   Provet implements the `buf.validate` schema at BSR commit `474a40234d2e` (`buf.build/bufbuild/protovalidate`), checked with the Protovalidate v1.2.0 conformance suite. Custom rules need a 64-bit platform: on 32-bit ones, where 64-bit integer fields would wrap when converted for Expr, they fail to compile.
 
    __Note:__ The `provet.v1` options use provisional extension numbers (51159 and 51160, from the private range).
 
@@ -123,8 +123,8 @@ A `Validator` is safe for concurrent use. It compiles the rules of each message 
 * `WithMessages` and `WithServices` - Compile rules up front, so a broken rule fails startup instead of the first request that reaches it.
 * `WithPrecompiledOnly` - Return a `CompilationError` for message types that weren't compiled up front, instead of compiling them on first use.
 * `WithFunction` - Add your own functions to custom rules.
-* `WithMaxRuleIterations` - Cap how many predicate iterations one evaluation of a custom rule may run.
-* `WithStrictTime` - Report Timestamps and Durations that are out of range or not normalized as violations, instead of normalizing them.
+* `WithMaxRuleIterations` - Cap how many iterations one evaluation of a custom rule may run: those of its predicates, and the items of the lists and maps that builtins walk inside them.
+* `WithStrictTime` - Report Timestamps and Durations that are out of range or not normalized as violations, instead of normalizing them and checking them against the field's other rules.
 * `WithAllowUnknownRules` - Skip rules Provet can't resolve, such as those of a newer Protovalidate or predefined rules missing from the extension type resolver, instead of failing compilation. CEL rules always fail.
 
 `WithMaxViolations`, `WithFailFast` and `WithNowFunc` work on `New` as defaults or on `Validate` for one call, and `Validate` also takes `WithFilter`. The package doc describes each option.
@@ -208,7 +208,7 @@ err := v.Validate(ctx, req.GetUser(), provet.WithFilter(filter))
 
 Mask paths are relative to the validated message, here the user. The filter checks the fields the paths name, everything nested in them and the fields on the way to them. Message rules only run for messages a path covers entirely, so those of the validated message itself don't run. A oneof's `required` rule also runs when a path names one of the oneof's fields.
 
-An empty mask, or one with the path `*`, checks everything, including the validated message's own rules: [AIP-134](https://google.aip.dev/134) reads both as a full update. `WithFilter` also takes your own `Filter` or `FilterFunc`.
+An empty mask, or one with the path `*`, checks everything, including the validated message's own rules: [AIP-134](https://google.aip.dev/134) reads both as a full update. Empty paths are ignored, so a mask made by splitting an empty string checks everything too. `WithFilter` also takes your own `Filter` or `FilterFunc`.
 
 ### Connect and gRPC
 

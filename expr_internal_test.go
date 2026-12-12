@@ -5,6 +5,7 @@ package provet
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/builtin"
 	"github.com/expr-lang/expr/checker"
+	"github.com/expr-lang/expr/parser/operator"
 	"github.com/expr-lang/expr/types"
 	provetpbv1 "github.com/novabyte/provet/provetpb/v1"
 	"google.golang.org/protobuf/encoding/prototext"
@@ -21,6 +23,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // allowed is a function that takes the context of the Validate call.
@@ -162,16 +165,49 @@ message_type {
 
 // TestBuiltinsClassified checks that the analysis knows every builtin of
 // Expr: a new Expr version that adds one fails here, until analyze.go
-// classifies it.
+// classifies it, as it does when a builtin starts or stops taking a
+// predicate.
 func TestBuiltinsClassified(t *testing.T) {
 	for _, fn := range builtin.Builtins {
-		if _, ok := builtins[fn.Name]; !ok {
+		info, ok := builtins[fn.Name]
+		switch {
+		case !ok:
 			t.Errorf("builtin %s isn't classified in analyze.go (builtins)", fn.Name)
+		case info.predicate != fn.Predicate:
+			t.Errorf("analyze.go says builtin %s takes a predicate: %v, Expr says %v", fn.Name, info.predicate, fn.Predicate)
 		}
 	}
-	for name := range builtins {
+	for name, info := range builtins {
 		if _, ok := builtin.Index[name]; !ok {
 			t.Errorf("analyze.go classifies %s, which isn't a builtin of Expr", name)
+		}
+		if info.partial && !info.predicate {
+			t.Errorf("analyze.go says %s has partial results, but it takes no predicate", name)
+		}
+	}
+}
+
+// TestOperatorsClassified checks that the analysis knows every operator of
+// Expr: a new Expr version that adds one fails here, until analyze.go
+// classifies it.
+func TestOperatorsClassified(t *testing.T) {
+	for _, tt := range []struct {
+		kind  string
+		expr  map[string]operator.Operator
+		known map[string]bool
+	}{
+		{"binary", operator.Binary, binaryOperators},
+		{"unary", operator.Unary, unaryOperators},
+	} {
+		for op := range tt.expr {
+			if _, ok := tt.known[op]; !ok {
+				t.Errorf("%s operator %s isn't classified in analyze.go", tt.kind, op)
+			}
+		}
+		for op := range tt.known {
+			if _, ok := tt.expr[op]; !ok {
+				t.Errorf("analyze.go classifies %s, which isn't a %s operator of Expr", op, tt.kind)
+			}
 		}
 	}
 }
@@ -181,8 +217,8 @@ type strangeNode struct {
 	ast.NilNode
 }
 
-// TestAnalyzerFailsClosed checks that builtins and node types the analysis
-// doesn't know, as a newer Expr can add, are rejected.
+// TestAnalyzerFailsClosed checks that builtins, operators and node types the
+// analysis doesn't know, as a newer Expr can add, are rejected.
 func TestAnalyzerFailsClosed(t *testing.T) {
 	a := &analyzer{this: scalarShape, use: &exprUse{}}
 	if err := a.visit(&ast.BuiltinNode{Name: "newBuiltin", Arguments: []ast.Node{&ast.IntegerNode{Value: 1}}}, nil, useValue); err == nil {
@@ -194,6 +230,19 @@ func TestAnalyzerFailsClosed(t *testing.T) {
 	}
 	if err := a.visit(&strangeNode{}, nil, useNilOK); err == nil || !strings.Contains(err.Error(), "unsupported expression") {
 		t.Errorf("an unknown node type: got %v", err)
+	}
+	one := &ast.IntegerNode{Value: 1}
+	for _, n := range []ast.Node{
+		&ast.BinaryNode{Operator: "<=>", Left: one, Right: one},
+		&ast.UnaryNode{Operator: "~", Node: one},
+		&ast.BinaryNode{Operator: "|", Left: one, Right: one},
+	} {
+		if err := a.visit(n, nil, useNilOK); err == nil || !strings.Contains(err.Error(), "isn't supported in rules") {
+			t.Errorf("an unknown operator: got %v", err)
+		}
+		if _, nilable := a.value(n, nil); !nilable {
+			t.Errorf("%s: an unknown operator gives values that can't be nil", n)
+		}
 	}
 }
 
@@ -294,5 +343,71 @@ func TestUnsignedOpsKeepTypes(t *testing.T) {
 		if _, err := program(tree, config); err != nil {
 			t.Errorf("%s: %v", src, err)
 		}
+	}
+}
+
+// TestFieldRulesConvertPartially checks that field rules on lists and maps
+// of messages convert only what they read of the items and values, unless
+// they use `this` whole.
+func TestFieldRulesConvertPartially(t *testing.T) {
+	fdp := &descriptorpb.FileDescriptorProto{}
+	err := prototext.Unmarshal([]byte(`name: "items.proto" package: "items" syntax: "proto3"
+message_type { name: "Leaf" field { name: "a" number: 1 type: TYPE_STRING } field { name: "b" number: 2 type: TYPE_INT64 } }
+message_type {
+  name: "M"
+  field { name: "leaves" number: 1 type: TYPE_MESSAGE type_name: ".items.Leaf" label: LABEL_REPEATED }
+  field { name: "named" number: 2 type: TYPE_MESSAGE type_name: ".items.M.NamedEntry" label: LABEL_REPEATED }
+  nested_type { name: "NamedEntry" options { map_entry: true }
+    field { name: "key" number: 1 type: TYPE_STRING } field { name: "value" number: 2 type: TYPE_MESSAGE type_name: ".items.Leaf" } }
+}`), fdp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := protodesc.NewFile(fdp, protoregistry.GlobalFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := file.Messages().ByName("M")
+	msg := dynamicpb.NewMessage(md)
+	if err := prototext.Unmarshal([]byte(`leaves { a: "x" b: 1 } named { key: "k" value { a: "x" b: 1 } }`), msg); err != nil {
+		t.Fatal(err)
+	}
+	leaf := map[string]any{"a": "x", "b": 1}
+	c := newExprCompiler(nil)
+	for _, tt := range []struct {
+		field, src string
+		want       any
+	}{
+		{"leaves", "all(this, #.b >= 0)", []any{map[string]any{"b": 1}}},
+		{"leaves", "len(this) <= 1000", []any{nil}},
+		{"leaves", "len(this) == 0 || this[0].a != ''", []any{map[string]any{"a": "x"}}},
+		{"leaves", "all(this, #.b >= 0) && this != nil", []any{leaf}},
+		{"leaves", "all(this, # != nil)", []any{leaf}},
+		{"named", "all(values(this), #.b >= 0)", map[string]any{"k": map[string]any{"b": 1}}},
+		{"named", "len(this) <= 1000 && 'k' in this && all(keys(this), # != '')", map[string]any{"k": nil}},
+		{"named", "this['k']?.a == 'x' || all(keys(this), this[#].b > 0)", map[string]any{"k": map[string]any{"a": "x", "b": 1}}},
+		{"named", "this['k'] != nil", map[string]any{"k": leaf}},
+		{"named", "len(values(this)) > 0", map[string]any{"k": leaf}},
+	} {
+		fd := md.Fields().ByName(protoreflect.Name(tt.field))
+		set, err := c.fieldSet([]exprRule{{rule: &provetpbv1.Rule{Id: "r", Expression: tt.src}}}, fd, false, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tt.src, err)
+		}
+		if got := set.conv(msg.Get(fd)); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s converts %v, want %v", tt.src, got, tt.want)
+		}
+	}
+}
+
+// TestCustomRulesNeed64Bits checks that custom rules don't compile where
+// int is narrower than 64 bits, as 64-bit integer fields would wrap.
+func TestCustomRulesNeed64Bits(t *testing.T) {
+	defer func(bits int) { intBits = bits }(intBits)
+	intBits = 32
+	_, err := newExprCompiler(nil).messageSet([]exprRule{{rule: &provetpbv1.Rule{Id: "r", Expression: "this.a > 0"}}}, pipelineMessage(t))
+	cerr, ok := errors.AsType[*CompilationError](err)
+	if !ok || cerr.RuleID != "r" || !strings.Contains(cerr.Err.Error(), "custom rules need a 64-bit platform: int is 32 bits wide here") {
+		t.Errorf("got %v, want a CompilationError about the platform", err)
 	}
 }

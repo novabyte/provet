@@ -6,6 +6,10 @@
 //
 // It depends only on google.golang.org/protobuf, the generated buf.validate
 // types and github.com/expr-lang/expr, which has no dependencies of its own.
+// Provet is tested with Expr v1.18.1, the version its go.mod requires. A
+// scheduled job also runs its tests and the conformance suite with the
+// latest Expr release, since Provet runs Expr's compile steps itself and
+// classifies its builtins, which a newer release can change.
 //
 //	v, err := provet.New(provet.WithServices(svc), provet.WithMaxViolations(100))
 //	...
@@ -29,10 +33,11 @@
 //
 // Validate takes the context of the call. It stops with the context's error
 // once the context is done, checking between messages, list items and map
-// entries, and custom rules, and every 128 iterations of the predicates of
-// custom rules. It passes the context to custom functions that take one;
-// see WithFunction. WithMaxRuleIterations also caps how many predicate
-// iterations one evaluation of a custom rule may run.
+// entries, and custom rules, and every 128 iterations of custom rules. It
+// passes the context to custom functions that take one; see WithFunction.
+// WithMaxRuleIterations also caps how many iterations one evaluation of a
+// custom rule may run: those of its predicates, and, inside predicates, the
+// items of the lists and maps that builtins and operators walk.
 //
 // # Standard rules
 //
@@ -40,9 +45,10 @@
 // Duration, Timestamp, FieldMask, wrappers, required, ignore, oneofs) is
 // implemented in Go. Violations carry the same rule IDs, field paths, rule
 // paths and messages as Protovalidate. IPs and prefixes follow net/netip;
-// URIs follow RFC 3986. Map entries are checked in key order, so violations
-// come in a stable order. This version implements the buf.validate schema at
-// BSR commit 474a40234d2e, the version its go.mod requires.
+// URIs follow RFC 3986. Map entries are reported in key order, so violations
+// come in a stable order and fail fast always reports the same one. This
+// version implements the buf.validate schema at BSR commit 474a40234d2e, the
+// version its go.mod requires.
 //
 // Rules it can't resolve are a compilation error, so none is skipped
 // silently: unknown fields in the rules, predefined rule extensions missing
@@ -57,7 +63,8 @@
 // Timestamps and Durations are read as Protovalidate reads them: Timestamps
 // with nanos out of range are normalized, and Durations are the sum of their
 // seconds and nanos, clamped to the range of time.Duration. WithStrictTime
-// reports such values, and those out of range, as violations instead.
+// reports such values, and those out of range, as violations instead, and
+// doesn't check them against the other rules of their field.
 //
 // A message named like a well-known type (google.protobuf.Duration, Any,
 // the wrappers, ...) must have that type's fields, as Provet reads them:
@@ -133,6 +140,8 @@
 // `this` expands to: reading a field that doesn't exist from them isn't
 // caught. Integer +, - and * on two ints or two uints fail with a
 // RuntimeError when they overflow, as in CEL, rather than wrap around.
+// Expressions whose analysis takes too much work, such as reduce calls
+// nested many levels deep, are a compilation error too.
 //
 // Unsigned integers are numbers, also next to ints and values of unknown
 // type: comparisons, %, in, .., indexes, slices, max, min and sort compare
@@ -144,7 +153,9 @@
 // int(x) fails for unsigned values above 2^63-1. Negating a value of
 // unknown type that holds a uint gives an int or fails; negating an
 // unsigned field is a compilation error. The bit functions read uints as
-// numbers and fail on results an int can't hold. sortBy can't order keys
+// numbers and fail on results an int can't hold, except bitshl, which drops
+// the bits it shifts out of an int like Go's << and Expr's bitshl: it only
+// fails on unsigned values above 2^63-1. sortBy can't order keys
 // that can be unsigned (uints, or values of unknown type), which is a
 // compilation error: sort by int(key) instead. uniq keeps the first of the
 // items that are equal (==), in linear time; items that are lists, maps or
@@ -176,14 +187,21 @@
 // this.limit > 0, are a compilation error, so a request that leaves a field
 // unset can't make a rule fail when it runs. The same holds for other values
 // that can be nil: map lookups, as the key can be missing (except m[#] in a
-// predicate over keys(m)), the items of google.protobuf.ListValue and
-// Value, including those of repeated Value fields, the #acc of reduce, max
-// and min of lists that can be empty, and the builtins that return nil when
-// they find nothing, such as find, first and findIndex. Builtins that fail
-// on nil items (sum and count without a predicate, sort, join, max, min,
-// mean, median, fromPairs and unique) reject lists whose items can be nil.
-// The check follows &&, ||, !, conditionals, variables declared with let and
-// the # of predicates. Methods, such as Year on a Timestamp, can't be called
+// predicate over keys(m), when the values of m can't be null, unlike those
+// of a Struct or of a map of google.protobuf.Value), the items of
+// google.protobuf.ListValue and Value, including those of repeated Value
+// fields, the #acc of reduce, max and min of lists that can be empty, the
+// builtins that return nil when they find nothing, such as find, first and
+// findIndex, and the results of WithFunction functions whose return type
+// can hold nil: interfaces such as any, pointers, maps, slices, functions
+// and channels. The result of ?? has the shape of both of its sides:
+// (this.e ?? {}).a can be nil, as {} has no field a, so it must be
+// compared or checked first; write this.e?.a ?? 0 instead. Builtins that
+// fail on nil items (sum and count without a predicate, sort, join, max,
+// min, mean, median, fromPairs and unique) reject lists whose items can be
+// nil. The check follows &&, ||, !, conditionals, variables declared with
+// let and the # of predicates: to check the result of a function, declare
+// it with let first. Methods, such as Year on a Timestamp, can't be called
 // on a value that can be nil, even with ?.: check it first. $env can't be
 // used.
 //
@@ -195,8 +213,10 @@
 // WithFunction functions. Values whose type is only known when the rule
 // runs fail then where a known type would fail to compile: a result that is
 // neither bool nor string, such as that of `this ?? true` on a
-// google.protobuf.Value field, and unique or uniq over items they can't
-// compare, such as google.protobuf.Value items that hold lists or structs.
+// google.protobuf.Value field, arguments of provet's functions of another
+// type, such as isNan(this.v ?? 0.0) on a Value that holds a string, and
+// unique or uniq over items they can't compare, such as
+// google.protobuf.Value items that hold lists or structs.
 //
 // # Values
 //
@@ -213,20 +233,32 @@
 // time.Duration, wrappers to their value, Struct, Value and ListValue to
 // JSON-like values, and other messages to map[string]any keyed by field name.
 // Fields with presence are absent from that map, so they read as nil, when
-// unset. Rules on messages convert only what they read: a field only
-// compared with nil is checked for presence, a nested message only gets the
-// fields read from it, and the items of a list read by predicates that don't
-// return them (all, any, none, one, count, sum, map, findIndex and
-// findLastIndex) or passed to len only get what the predicates read. Using
-// `this` as a whole, rather than through its fields, converts all of it.
-// Custom rules assume a 64-bit platform: on 32-bit ones, int and uint are 32
-// bits wide, so 64-bit integer fields wrap when converted.
+// unset. Rules convert only what they read: a field only compared with nil
+// is checked for presence, a nested message only gets the fields read from
+// it, and the items of a list, or the values of a map, of messages only get
+// the fields read from them: none when only len reads the list, or len,
+// keys or in the map. Items and values are read by index or key, as in
+// this.items[0].a, or by predicates that don't return them (all, any, none,
+// one, count, sum, map, findIndex and findLastIndex), over the list or over
+// values(m). This holds for the fields of `this` in message rules, and for
+// `this` in rules on a list or map field. Using `this` as a whole, rather
+// than through its fields, items or values, converts all of it.
+// Custom rules need a 64-bit platform: where int is narrower than 64 bits,
+// 64-bit integer fields would wrap when converted, so custom rules fail to
+// compile with a CompilationError there. Standard rules don't depend on it.
 //
 // Besides Expr's builtins, expressions can call isEmail, isHostname, isIp,
 // isIpPrefix, isUri, isUriRef, isHostAndPort, isNan, isInf and unique, with
 // the arguments of their Protovalidate counterparts, and bytesToString, which
 // converts UTF-8 bytes to a string like CEL's string(bytes) and fails on
-// invalid UTF-8. The items of unique must be strings, integers (enums
+// invalid UTF-8. isNan and isInf take a float, and the version of isIp and
+// isIpPrefix and the sign of isInf an int: other kinds of numbers, such as
+// an int field given to isNan or a uint version, are a compilation error,
+// so convert them with float() or int(). Integer literals are taken as
+// floats, as in isInf(1). unique takes a list of any type, such as that of
+// split or .., and compares its items as CEL does: integers and floats as
+// numbers, so [1, 1.0] isn't unique, NaN as equal to nothing, and bytes as
+// never equal to strings. Its items must be strings, integers (enums
 // included), unsigned integers, floats, bools or bytes: items of other types
 // known when the rule compiles, such as Timestamps, Durations, messages,
 // lists and maps, are a compilation error. WithFunction adds more, which

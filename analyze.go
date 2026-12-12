@@ -27,8 +27,8 @@ import (
 
 // exprUse records how the expressions of a set use their variables.
 type exprUse struct {
-	// bare is set when `this` is used other than to read one of its
-	// fields.
+	// bare is set when `this` is used other than to read its fields, items
+	// or values.
 	bare bool
 	now  bool
 	ctx  bool
@@ -37,8 +37,10 @@ type exprUse struct {
 }
 
 // read is what expressions read of a value: all of it, some of its fields,
-// or, when neither, only whether it is set. items is what predicates and
-// len read of the items of a list that is not read whole.
+// or, when neither, only whether it is set. items is what is read of the
+// items of a list, or the values of a map, that is not read whole: through
+// predicates that don't return them, or one by one. It is empty when only
+// len reads the list, or len, keys or in the map.
 type read struct {
 	whole  bool
 	fields map[string]*read
@@ -46,6 +48,12 @@ type read struct {
 }
 
 func (r *read) child(name string) *read {
+	if name == itemStep {
+		if r.items == nil {
+			r.items = &read{}
+		}
+		return r.items
+	}
 	next := r.fields[name]
 	if next == nil {
 		if r.fields == nil {
@@ -70,8 +78,8 @@ func (r *read) add(path []string, presence bool) {
 	}
 }
 
-// itemsAt returns what is read of the items of the list at path, or nil if
-// the list is read whole.
+// itemsAt returns what is read of the items of the list or map at path, or
+// nil if it is read whole.
 func (r *read) itemsAt(path []string) *read {
 	for _, name := range path {
 		if r.whole {
@@ -82,18 +90,7 @@ func (r *read) itemsAt(path []string) *read {
 	if r.whole {
 		return nil
 	}
-	if r.items == nil {
-		r.items = &read{}
-	}
-	return r.items
-}
-
-// partialItems are the builtins whose results don't include the items of
-// the list they iterate, so expressions only see what their predicates
-// read of each item.
-var partialItems = map[string]bool{
-	"all": true, "any": true, "none": true, "one": true, "count": true, "sum": true,
-	"map": true, "findIndex": true, "findLastIndex": true,
+	return r.child(itemStep)
 }
 
 // kind is what the analysis knows a value is.
@@ -117,8 +114,8 @@ type shape struct {
 	// md is the message type of messageKind values.
 	md protoreflect.MessageDescriptor
 	// item describes list items and map values; itemNil reports whether
-	// list items can be nil. Lookups of map keys can always give nil, as
-	// the key can be missing.
+	// they can be nil. Lookups of map keys can always give nil, as the key
+	// can be missing.
 	item    *shape
 	itemNil bool
 }
@@ -132,7 +129,8 @@ var (
 func fieldShape(fd protoreflect.FieldDescriptor) *shape {
 	switch {
 	case fd.IsMap():
-		return &shape{kind: mapKind, item: valueShape(fd.MapValue())}
+		item := valueShape(fd.MapValue())
+		return &shape{kind: mapKind, item: item, itemNil: item.kind == unknownKind}
 	case fd.IsList():
 		item := valueShape(fd)
 		return &shape{kind: listKind, item: item, itemNil: item.kind == unknownKind}
@@ -148,7 +146,7 @@ func valueShape(fd protoreflect.FieldDescriptor) *shape {
 	}
 	switch md.FullName() {
 	case "google.protobuf.Struct":
-		return &shape{kind: mapKind, item: unknownShape}
+		return &shape{kind: mapKind, item: unknownShape, itemNil: true}
 	case "google.protobuf.ListValue":
 		return &shape{kind: listKind, item: unknownShape, itemNil: true}
 	case "google.protobuf.Value":
@@ -218,16 +216,11 @@ func sameShape(a, b *shape) bool {
 	return a.kind == b.kind && a.md == b.md && a.itemNil == b.itemNil && sameShape(a.item, b.item)
 }
 
-// predicateBuiltins are the builtins whose second argument is a predicate
-// over the items of the first.
-var predicateBuiltins = map[string]bool{
-	"all": true, "none": true, "any": true, "one": true, "filter": true, "map": true,
-	"find": true, "findIndex": true, "findLast": true, "findLastIndex": true,
-	"count": true, "sum": true, "groupBy": true, "sortBy": true, "reduce": true,
-}
-
-// builtinUse is how a builtin uses its arguments.
+// builtinUse is what the analysis knows of a builtin: how it uses its
+// arguments, and what it returns.
 type builtinUse struct {
+	// result is what the builtin returns.
+	result builtinResult
 	// lists is the number of leading arguments whose items the builtin
 	// reads, and fails on when they are nil, -1 for all of them. count and
 	// sum only read them without a predicate.
@@ -235,9 +228,46 @@ type builtinUse struct {
 	// deep is set when it also reads the items of nested lists, as max
 	// does, so values of unknown shape can hide nil items.
 	deep bool
+	// predicate is set when its second argument can be a predicate over the
+	// items of the first.
+	predicate bool
+	// partial is set when the results of a builtin with a predicate don't
+	// include the items of the list it iterates, so expressions only see
+	// what the predicate reads of each item, or of each value of m when it
+	// iterates values(m).
+	partial bool
+	// walks is the number of leading arguments it walks, lists or maps, in
+	// time linear in their length, -1 for all of them; see chargeWalks.
+	// count and sum only walk theirs without a predicate, whose closure
+	// counts its iterations itself. len, first, last, get and take take
+	// constant time.
+	walks int
 	// rejected explains why rules can't call it.
 	rejected string
 }
+
+// builtinResult is what a builtin returns. The zero value, resultAny, is
+// what the analysis assumes of builtins it doesn't know.
+type builtinResult uint8
+
+const (
+	// resultAny can be nil, or anything with fields or items that can be.
+	resultAny builtinResult = iota
+	// resultScalar is never nil, and has no fields or items to read.
+	resultScalar
+	// resultValue is never nil, but anything else is unknown.
+	resultValue
+	// resultScalars is a list of scalars.
+	resultScalars
+	// resultItems is a list of items of the first argument.
+	resultItems
+	// resultItem is an item of the first argument, or nil.
+	resultItem
+	// resultScalarOrNil is a scalar, or nil.
+	resultScalarOrNil
+	// resultComputed depends on the arguments; see computedValue.
+	resultComputed
+)
 
 const hostTimeZone = "it loads the time zone database of the host"
 
@@ -245,22 +275,93 @@ const hostTimeZone = "it loads the time zone database of the host"
 // from it, such as those a newer Expr adds, return values that can be nil,
 // and can't take predicates.
 var builtins = map[string]builtinUse{
-	"all": {}, "none": {}, "any": {}, "one": {}, "filter": {}, "map": {}, "find": {},
-	"findIndex": {}, "findLast": {}, "findLastIndex": {}, "count": {lists: 1}, "sum": {lists: 1},
-	"groupBy": {}, "sortBy": {}, "reduce": {}, "len": {}, "type": {}, "abs": {}, "log2": {},
-	"ceil": {}, "floor": {}, "round": {}, "int": {}, "float": {}, "string": {}, "trim": {},
-	"trimPrefix": {}, "trimSuffix": {}, "upper": {}, "lower": {}, "split": {}, "splitAfter": {},
-	"replace": {}, "repeat": {}, "join": {lists: 1}, "indexOf": {}, "lastIndexOf": {},
-	"hasPrefix": {}, "hasSuffix": {}, "max": {lists: -1, deep: true}, "min": {lists: -1, deep: true},
-	"mean": {lists: -1, deep: true}, "median": {lists: -1, deep: true}, "toJSON": {}, "fromJSON": {},
-	"toBase64": {}, "fromBase64": {}, "duration": {}, "date": {}, "first": {}, "last": {},
-	"get": {}, "take": {}, "keys": {}, "values": {}, "toPairs": {}, "fromPairs": {lists: 1},
-	"merge": {}, "reverse": {}, "uniq": {}, "concat": {}, "flatten": {}, "sort": {lists: 1},
-	"bitand": {}, "bitor": {}, "bitxor": {}, "bitnand": {}, "bitshl": {}, "bitshr": {},
-	"bitushr": {}, "bitnot": {},
-	"now":      {rejected: "now() reads the clock of the host; use the variable now"},
-	"timezone": {rejected: "timezone isn't supported in rules: " + hostTimeZone},
+	"all":           {result: resultScalar, predicate: true, partial: true},
+	"none":          {result: resultScalar, predicate: true, partial: true},
+	"any":           {result: resultScalar, predicate: true, partial: true},
+	"one":           {result: resultScalar, predicate: true, partial: true},
+	"filter":        {result: resultItems, predicate: true},
+	"map":           {result: resultComputed, predicate: true, partial: true},
+	"find":          {result: resultItem, predicate: true},
+	"findIndex":     {result: resultScalarOrNil, predicate: true, partial: true},
+	"findLast":      {result: resultItem, predicate: true},
+	"findLastIndex": {result: resultScalarOrNil, predicate: true, partial: true},
+	"count":         {result: resultScalar, lists: 1, predicate: true, partial: true, walks: 1},
+	"sum":           {result: resultScalar, lists: 1, predicate: true, partial: true, walks: 1},
+	"groupBy":       {result: resultComputed, predicate: true},
+	"sortBy":        {result: resultItems, predicate: true},
+	"reduce":        {result: resultComputed, predicate: true},
+	"len":           {result: resultScalar},
+	"type":          {result: resultScalar},
+	"abs":           {result: resultScalar},
+	"log2":          {result: resultScalar},
+	"ceil":          {result: resultScalar},
+	"floor":         {result: resultScalar},
+	"round":         {result: resultScalar},
+	"int":           {result: resultScalar},
+	"float":         {result: resultScalar},
+	"string":        {result: resultScalar, walks: 1},
+	"trim":          {result: resultScalar},
+	"trimPrefix":    {result: resultScalar},
+	"trimSuffix":    {result: resultScalar},
+	"upper":         {result: resultScalar},
+	"lower":         {result: resultScalar},
+	"split":         {result: resultScalars},
+	"splitAfter":    {result: resultScalars},
+	"replace":       {result: resultScalar},
+	"repeat":        {result: resultScalar},
+	"join":          {result: resultScalar, lists: 1, walks: 1},
+	"indexOf":       {result: resultScalar},
+	"lastIndexOf":   {result: resultScalar},
+	"hasPrefix":     {result: resultScalar},
+	"hasSuffix":     {result: resultScalar},
+	"max":           {result: resultComputed, lists: -1, deep: true, walks: -1},
+	"min":           {result: resultComputed, lists: -1, deep: true, walks: -1},
+	"mean":          {result: resultScalar, lists: -1, deep: true, walks: -1},
+	"median":        {result: resultScalar, lists: -1, deep: true, walks: -1},
+	"toJSON":        {result: resultScalar, walks: 1},
+	"fromJSON":      {result: resultAny},
+	"toBase64":      {result: resultScalar},
+	"fromBase64":    {result: resultScalar},
+	"duration":      {result: resultScalar},
+	"date":          {result: resultScalar},
+	"first":         {result: resultItem},
+	"last":          {result: resultItem},
+	"get":           {result: resultItem},
+	"take":          {result: resultItems},
+	"keys":          {result: resultScalars, walks: 1},
+	"values":        {result: resultComputed, walks: 1},
+	"toPairs":       {result: resultValue, walks: 1},
+	"fromPairs":     {result: resultValue, lists: 1, walks: 1},
+	"merge":         {result: resultValue, walks: -1},
+	"reverse":       {result: resultItems, walks: 1},
+	"uniq":          {result: resultItems, walks: 1},
+	"concat":        {result: resultComputed, walks: -1},
+	"flatten":       {result: resultValue, walks: 1},
+	"sort":          {result: resultItems, lists: 1, walks: 1},
+	"bitand":        {result: resultScalar},
+	"bitor":         {result: resultScalar},
+	"bitxor":        {result: resultScalar},
+	"bitnand":       {result: resultScalar},
+	"bitshl":        {result: resultScalar},
+	"bitshr":        {result: resultScalar},
+	"bitushr":       {result: resultScalar},
+	"bitnot":        {result: resultScalar},
+	"now":           {result: resultScalar, rejected: "now() reads the clock of the host; use the variable now"},
+	"timezone":      {result: resultScalar, rejected: "timezone isn't supported in rules: " + hostTimeZone},
 }
+
+// binaryOperators lists every binary operator of Expr the analysis knows,
+// and whether rules can use it: the parser turns pipes (|) into calls.
+// Operators missing from it, such as those a newer Expr adds, are rejected.
+var binaryOperators = map[string]bool{
+	"|": false, "or": true, "||": true, "and": true, "&&": true, "==": true, "!=": true, "<": true,
+	">": true, ">=": true, "<=": true, "in": true, "matches": true, "contains": true, "startsWith": true,
+	"endsWith": true, "..": true, "+": true, "-": true, "*": true, "/": true, "%": true, "**": true,
+	"^": true, "??": true,
+}
+
+// unaryOperators lists every unary operator of Expr the analysis knows.
+var unaryOperators = map[string]bool{"not": true, "!": true, "-": true, "+": true}
 
 // itemsCanBeNil reports whether values of s can have nil items, or, when
 // deep, nil items in nested lists. Values of unknown shape can be lists
@@ -292,6 +393,35 @@ type analyzer struct {
 	// compared as values of no static type: Expr compares two typed values
 	// with instructions that fail on nil.
 	wraps []*ast.Node
+	// steps counts the work of the analysis, up to maxAnalysisSteps.
+	steps int
+}
+
+// maxAnalysisSteps bounds the work of analyzing one expression. The
+// analysis of the predicate of reduce analyzes it again, so nested reduces
+// take time exponential in their depth.
+const maxAnalysisSteps = 100_000
+
+// tooComplex stops an analysis that exceeds maxAnalysisSteps.
+type tooComplex struct{}
+
+func (a *analyzer) step() {
+	if a.steps++; a.steps > maxAnalysisSteps {
+		panic(tooComplex{})
+	}
+}
+
+// analyze analyzes the expression at root; see visit.
+func (a *analyzer) analyze(root ast.Node) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(tooComplex); !ok {
+				panic(r)
+			}
+			err = errors.New("the expression is too complex to analyze; simplify it, for example by nesting fewer reduce calls")
+		}
+	}()
+	return a.visit(root, nil, useValue)
 }
 
 // predicateScope describes the items a predicate's # stands for, and the
@@ -382,6 +512,7 @@ func (a *analyzer) key(n ast.Node) (string, bool) {
 // value describes the values of n, and reports whether they can be nil
 // given g.
 func (a *analyzer) value(n ast.Node, g guards) (*shape, bool) {
+	a.step()
 	s, nilable := a.rawValue(n, g)
 	if nilable {
 		if k, ok := a.key(n); ok && g.has(k) {
@@ -437,7 +568,7 @@ func (a *analyzer) rawValue(n ast.Node, g guards) (*shape, bool) {
 		base, baseNil := a.value(n.Node, g)
 		if p, ok := n.Property.(*ast.PointerNode); ok && p.Name == "" && base.kind == mapKind && len(a.scopes) > 0 {
 			if k, ok := a.key(n.Node); ok && k == a.scopes[len(a.scopes)-1].keysOf {
-				return base.item, baseNil && n.Optional
+				return base.item, base.itemNil || baseNil && n.Optional
 			}
 		}
 		s, nilable := member(base, n.Property)
@@ -448,16 +579,26 @@ func (a *analyzer) rawValue(n ast.Node, g guards) (*shape, bool) {
 	case *ast.BinaryNode:
 		switch n.Operator {
 		case "??":
-			left, _ := a.value(n.Left, g)
 			right, rightNil := a.value(n.Right, g)
-			if left.kind == unknownKind {
-				left = right
+			if _, ok := n.Left.(*ast.NilNode); ok {
+				return right, rightNil
 			}
-			return left, rightNil
+			left, _ := a.value(n.Left, g)
+			return merge(left, right), rightNil
 		case "..":
 			return listShape(scalarShape, false), false
 		}
+		if !binaryOperators[n.Operator] {
+			return unknownShape, true
+		}
 		return scalarShape, false
+	case *ast.UnaryNode:
+		if !unaryOperators[n.Operator] {
+			return unknownShape, true
+		}
+		return scalarShape, false
+	case *ast.CallNode:
+		return callValue(n)
 	case *ast.ConditionalNode:
 		s1, nil1 := a.value(n.Exp1, g.with(a.asserts(n.Cond, true)))
 		s2, nil2 := a.value(n.Exp2, g.with(a.asserts(n.Cond, false)))
@@ -474,18 +615,20 @@ func (a *analyzer) rawValue(n ast.Node, g guards) (*shape, bool) {
 		return listShape(item, itemNil), false
 	case *ast.MapNode:
 		var item *shape
+		itemNil := false
 		for _, node := range n.Pairs {
-			s, _ := a.value(node.(*ast.PairNode).Value, g)
+			s, nilable := a.value(node.(*ast.PairNode).Value, g)
 			if item == nil {
 				item = s
 			} else {
 				item = merge(item, s)
 			}
+			itemNil = itemNil || nilable
 		}
 		if item == nil {
 			item = unknownShape
 		}
-		return &shape{kind: mapKind, item: item}, false
+		return &shape{kind: mapKind, item: item, itemNil: itemNil}, false
 	case *ast.BuiltinNode:
 		return a.builtinValue(n, g)
 	case *ast.VariableDeclaratorNode:
@@ -501,11 +644,56 @@ func (a *analyzer) rawValue(n ast.Node, g guards) (*shape, bool) {
 			return unknownShape, true
 		}
 		return scalarShape, false
-	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.StringNode, *ast.BytesNode,
-		*ast.UnaryNode, *ast.CallNode, *ast.PredicateNode:
+	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.StringNode, *ast.BytesNode, *ast.PredicateNode:
 		return scalarShape, false
 	}
 	return unknownShape, true
+}
+
+// callValue describes what a call returns. provet's functions, and those
+// its patches call, return values. Other functions, those of WithFunction,
+// can return nil when their return type can hold it.
+func callValue(n *ast.CallNode) (*shape, bool) {
+	if !userFunction(n) {
+		return scalarShape, false
+	}
+	t := n.Nature().Type
+	return typeShape(t, 0), t == nil || nilKind(t)
+}
+
+// userFunction reports whether n calls a function of WithFunction rather
+// than one of provet's, one its patches call, or a method.
+func userFunction(n *ast.CallNode) bool {
+	id, ok := n.Callee.(*ast.IdentifierNode)
+	return ok && !strings.HasPrefix(id.Value, "$") && !providedFunctions()[id.Value]
+}
+
+// nilKind reports whether values of type t can be nil.
+func nilKind(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Interface, reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return true
+	}
+	return false
+}
+
+// typeShape describes the values of type t.
+func typeShape(t reflect.Type, depth int) *shape {
+	switch {
+	case t == nil || depth > 8:
+		return unknownShape
+	case t == reflect.TypeFor[[]byte]():
+		return scalarShape
+	}
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array:
+		return listShape(typeShape(t.Elem(), depth+1), nilKind(t.Elem()))
+	case reflect.Map:
+		return &shape{kind: mapKind, item: typeShape(t.Elem(), depth+1), itemNil: nilKind(t.Elem())}
+	case reflect.Interface, reflect.Pointer, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return unknownShape
+	}
+	return scalarShape
 }
 
 func (a *analyzer) builtinValue(n *ast.BuiltinNode, g guards) (*shape, bool) {
@@ -516,10 +704,30 @@ func (a *analyzer) builtinValue(n *ast.BuiltinNode, g guards) (*shape, bool) {
 		s, _ := a.value(n.Arguments[0], g)
 		return s
 	}
-	switch n.Name {
-	case "filter", "sortBy", "sort", "reverse", "take", "uniq":
+	switch builtins[n.Name].result {
+	case resultScalar:
+		return scalarShape, false
+	case resultValue:
+		return unknownShape, false
+	case resultScalars:
+		return listShape(scalarShape, false), false
+	case resultItems:
 		item, itemNil := itemOf(first())
 		return listShape(item, itemNil), false
+	case resultItem:
+		item, _ := itemOf(first())
+		return item, true
+	case resultScalarOrNil:
+		return scalarShape, true
+	case resultComputed:
+		return a.computedValue(n, g, first)
+	}
+	return unknownShape, true
+}
+
+// computedValue describes what a builtin of resultComputed returns.
+func (a *analyzer) computedValue(n *ast.BuiltinNode, g guards, first func() *shape) (*shape, bool) {
+	switch n.Name {
 	case "concat":
 		var item *shape
 		itemNil := false
@@ -537,11 +745,11 @@ func (a *analyzer) builtinValue(n *ast.BuiltinNode, g guards) (*shape, bool) {
 			item = unknownShape
 		}
 		return listShape(item, itemNil), false
-	case "keys", "split", "splitAfter":
-		return listShape(scalarShape, false), false
 	case "values":
-		item, _ := itemOf(first())
-		return listShape(item, true), false
+		if s := first(); s.kind == mapKind {
+			return listShape(s.item, s.itemNil), false
+		}
+		return listShape(unknownShape, true), false
 	case "map":
 		if len(n.Arguments) < 2 {
 			return listShape(unknownShape, true), false
@@ -555,16 +763,8 @@ func (a *analyzer) builtinValue(n *ast.BuiltinNode, g guards) (*shape, bool) {
 		a.scopes = a.scopes[:len(a.scopes)-1]
 		return listShape(body, bodyNil), false
 	case "groupBy":
-		s := first()
-		item, itemNil := itemOf(s)
+		item, itemNil := itemOf(first())
 		return &shape{kind: mapKind, item: listShape(item, itemNil)}, false
-	case "find", "findLast", "first", "last", "get":
-		item, _ := itemOf(first())
-		return item, true
-	case "findIndex", "findLastIndex":
-		return scalarShape, true
-	case "fromJSON":
-		return unknownShape, true
 	case "max", "min":
 		// They return nil when their arguments are only empty lists. A
 		// scalar, or a list literal with one, makes them return a value.
@@ -585,12 +785,6 @@ func (a *analyzer) builtinValue(n *ast.BuiltinNode, g guards) (*shape, bool) {
 				return sc.acc, sc.accNil
 			}
 		}
-		return unknownShape, true
-	case "flatten", "merge", "toPairs", "fromPairs":
-		return unknownShape, false
-	}
-	if _, ok := builtins[n.Name]; ok {
-		return scalarShape, false
 	}
 	return unknownShape, true
 }
@@ -638,6 +832,7 @@ func (a *analyzer) declare(n *ast.VariableDeclaratorNode, g guards) (restore fun
 // visit analyzes n, used as u, rejecting uses of values that can be nil
 // where nil fails, and records what it reads of `this`.
 func (a *analyzer) visit(n ast.Node, g guards, u use) error {
+	a.step()
 	switch n := n.(type) {
 	case nil:
 		return nil
@@ -686,13 +881,21 @@ func (a *analyzer) visit(n ast.Node, g guards, u use) error {
 			err = errors.Join(a.visit(n.Left, g, useValue), a.visit(n.Right, g.with(a.asserts(n.Left, true)), useValue))
 		case "||", "or":
 			err = errors.Join(a.visit(n.Left, g, useValue), a.visit(n.Right, g.with(a.asserts(n.Left, false)), useValue))
+		case "in":
+			err = errors.Join(a.visit(n.Left, g, useValue), a.contains(n.Right, g))
 		default:
+			if !binaryOperators[n.Operator] {
+				return fmt.Errorf("operator %s isn't supported in rules", n.Operator)
+			}
 			err = errors.Join(a.visit(n.Left, g, useValue), a.visit(n.Right, g, useValue))
 		}
 		if err != nil {
 			return err
 		}
 	case *ast.UnaryNode:
+		if !unaryOperators[n.Operator] {
+			return fmt.Errorf("operator %s isn't supported in rules", n.Operator)
+		}
 		if err := a.visit(n.Node, g, useValue); err != nil {
 			return err
 		}
@@ -774,13 +977,18 @@ func text(n ast.Node) string {
 		if n.Optional {
 			dot = "?."
 		}
+		base := text(n.Node)
+		switch n.Node.(type) {
+		case *ast.BinaryNode, *ast.ConditionalNode:
+			base = "(" + base + ")"
+		}
 		if name, ok := n.Property.(*ast.StringNode); ok {
-			return text(n.Node) + dot + name.Value
+			return base + dot + name.Value
 		}
 		if n.Optional {
-			return text(n.Node) + "?.[" + n.Property.String() + "]"
+			return base + "?.[" + n.Property.String() + "]"
 		}
-		return text(n.Node) + "[" + n.Property.String() + "]"
+		return base + "[" + n.Property.String() + "]"
 	}
 	return n.String()
 }
@@ -805,8 +1013,9 @@ func nilError(n ast.Node) error {
 	return fmt.Errorf("%s can be nil; compare it, give it a default with ??, or check it isn't nil first", text)
 }
 
-// member analyzes a read of a field, list item or map value. Field reads
-// of `this` and # are recorded; anything else read through is read whole.
+// member analyzes a read of a field, list item or map value. Reads of
+// `this` and # through fields, list items and map values are recorded;
+// anything else read through is read whole.
 func (a *analyzer) member(n *ast.MemberNode, g guards) error {
 	if r, ok := a.ref(n); ok {
 		if err := a.chain(n, g); err != nil {
@@ -824,12 +1033,17 @@ func (a *analyzer) member(n *ast.MemberNode, g guards) error {
 		if n.Method {
 			return fmt.Errorf("%s can be unset (nil), so calling methods on it fails; check %s != nil first", text(n.Node), text(n.Node))
 		}
-		return fmt.Errorf("%s can be unset (nil), so reading %s from it fails; read it with ?., or check %s != nil first", text(n.Node), property(n.Property), text(n.Node))
+		return readNilError(n)
 	}
 	return a.visit(n.Property, g, useValue)
 }
 
-// chain checks the objects a chain of field reads reads through.
+func readNilError(n *ast.MemberNode) error {
+	return fmt.Errorf("%s can be unset (nil), so reading %s from it fails; read it with ?., or check %s != nil first", text(n.Node), property(n.Property), text(n.Node))
+}
+
+// chain checks the objects a chain of reads (see ref) reads through, and the
+// keys and indexes it reads them with.
 func (a *analyzer) chain(n ast.Node, g guards) error {
 	switch n := n.(type) {
 	case *ast.ChainNode:
@@ -840,10 +1054,14 @@ func (a *analyzer) chain(n ast.Node, g guards) error {
 		}
 		if _, baseNil := a.value(n.Node, g); baseNil && !n.Optional {
 			name, _ := memberName(n)
+			if r, _ := a.ref(n.Node); name == "" || slices.Contains(r.path, itemStep) {
+				return readNilError(n)
+			}
 			object := text(n.Node)
 			return fmt.Errorf("%s can be unset, so reading %s from it fails; read it with %s?.%s, or check %s != nil first",
 				object, name, object, name, object)
 		}
+		return a.visit(n.Property, g, useValue)
 	}
 	return nil
 }
@@ -867,10 +1085,90 @@ func (a *analyzer) call(n *ast.CallNode, g guards) error {
 	for _, arg := range n.Arguments {
 		errs = append(errs, a.visit(arg, g, useValue))
 	}
-	if id, ok := n.Callee.(*ast.IdentifierNode); ok && id.Value == "unique" && len(n.Arguments) == 1 {
-		errs = append(errs, a.items(n.Arguments[0], "unique", false, g), uniqueItems(n.Arguments[0]))
+	if id, ok := n.Callee.(*ast.IdentifierNode); ok {
+		errs = append(errs, numberArgs(id.Value, n.Arguments))
+		if id.Value == "unique" && len(n.Arguments) == 1 {
+			errs = append(errs, a.items(n.Arguments[0], "unique", false, g), uniqueItems(n.Arguments[0]))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// numberArgs rejects arguments of provet's functions that take a float or
+// an int whose values can be numbers of another kind: Expr's checker lets
+// integers of any kind fill those parameters, and only converts integer
+// literals to floats.
+func numberArgs(fn string, args []ast.Node) error {
+	var floats, ints []ast.Node
+	switch fn {
+	case "isNan":
+		floats = args
+	case "isInf":
+		floats, ints = args[:min(len(args), 1)], args[min(len(args), 1):]
+	case "isIp", "isIpPrefix":
+		ints = args[min(len(args), 1):]
+	}
+	for _, arg := range floats {
+		if bad, class := wrongNumber(arg, true); bad != nil {
+			return fmt.Errorf("%s takes a float, but %s is %s; convert it with float(...), or write a float such as 0.0", fn, text(bad), class)
+		}
+	}
+	for _, arg := range ints {
+		if bad, class := wrongNumber(arg, false); bad != nil {
+			return fmt.Errorf("%s takes an int, but %s is %s; convert it with int(...)", fn, text(bad), class)
+		}
+	}
+	return nil
+}
+
+// wrongNumber returns the part of n, the argument of a parameter that takes
+// a float or a signed int, whose values are numbers of another kind, and
+// what they are. ?? and conditionals give values of either side. Integer
+// literals passed as floats are converted by Expr's checker.
+func wrongNumber(n ast.Node, float bool) (ast.Node, string) {
+	switch m := n.(type) {
+	case *ast.BinaryNode:
+		if m.Operator == "??" {
+			if bad, class := wrongNumber(m.Left, float); bad != nil {
+				return bad, class
+			}
+			return wrongNumber(m.Right, float)
+		}
+	case *ast.ConditionalNode:
+		if bad, class := wrongNumber(m.Exp1, float); bad != nil {
+			return bad, class
+		}
+		return wrongNumber(m.Exp2, float)
+	}
+	t := n.Nature().Type
+	if t == nil {
+		return nil, ""
+	}
+	switch k := t.Kind(); {
+	case k == reflect.Float32 || k == reflect.Float64:
+		if !float {
+			return n, "a float"
+		}
+	case classOfType(t) == uintClass:
+		return n, "an unsigned int"
+	case classOfType(t) == intClass && float && !floatLiteral(n):
+		return n, "an int"
+	}
+	return nil, ""
+}
+
+// floatLiteral reports whether n is a number literal that Expr's checker
+// converted to a float, maybe negated or combined with others by +, - and *.
+func floatLiteral(n ast.Node) bool {
+	switch n := n.(type) {
+	case *ast.FloatNode:
+		return true
+	case *ast.UnaryNode:
+		return floatLiteral(n.Node)
+	case *ast.BinaryNode:
+		return (n.Operator == "+" || n.Operator == "-" || n.Operator == "*") && floatLiteral(n.Left) && floatLiteral(n.Right)
+	}
+	return false
 }
 
 func derefType(t reflect.Type) reflect.Type {
@@ -897,7 +1195,8 @@ var timeType = reflect.TypeFor[time.Time]()
 
 // builtin analyzes calls of builtins. A list of messages iterated by a
 // predicate that doesn't return its items, or passed to len, is not read
-// whole: only what the predicate reads of each item is.
+// whole: only what the predicate reads of each item is. Nor are maps passed
+// to len or keys, or whose values such a predicate iterates with values.
 func (a *analyzer) builtin(n *ast.BuiltinNode, g guards) error {
 	info, known := builtins[n.Name]
 	switch {
@@ -914,7 +1213,7 @@ func (a *analyzer) builtin(n *ast.BuiltinNode, g guards) error {
 		return nil
 	}
 	var pred *ast.PredicateNode
-	if len(n.Arguments) >= 2 && known && predicateBuiltins[n.Name] {
+	if len(n.Arguments) >= 2 && info.predicate {
 		pred, _ = n.Arguments[1].(*ast.PredicateNode)
 	}
 	switch {
@@ -928,6 +1227,11 @@ func (a *analyzer) builtin(n *ast.BuiltinNode, g guards) error {
 		}
 	}
 	if pred == nil && (n.Name != "len" || len(n.Arguments) != 1) {
+		if n.Name == "keys" && len(n.Arguments) == 1 {
+			if _, ok, err := a.itemsRead(n.Arguments[0], g); ok {
+				return err
+			}
+		}
 		var errs []error
 		for i, arg := range n.Arguments {
 			if _, ok := arg.(*ast.PredicateNode); ok {
@@ -942,20 +1246,22 @@ func (a *analyzer) builtin(n *ast.BuiltinNode, g guards) error {
 	}
 	coll := n.Arguments[0]
 	scope := a.scopeOf(coll, g)
-	collShape, _ := a.value(coll, g)
-	r, isRef := a.ref(coll)
-	if isRef && len(r.path) > 0 && collShape.kind == listKind && (pred == nil || partialItems[n.Name]) {
-		if err := a.chain(coll, g); err != nil {
+	tracked := false
+	if pred == nil || info.partial {
+		items := coll
+		if v, ok := coll.(*ast.BuiltinNode); ok && v.Name == "values" && len(v.Arguments) == 1 && pred != nil {
+			items = v.Arguments[0]
+		}
+		rd, ok, err := a.itemsRead(items, g)
+		if err != nil {
 			return err
 		}
-		if _, collNil := a.value(coll, g); collNil {
-			return nilError(coll)
+		scope.read, tracked = rd, ok
+	}
+	if !tracked {
+		if err := a.visit(coll, g, useValue); err != nil {
+			return err
 		}
-		if rd := a.reads(r); rd != nil {
-			scope.read = rd.itemsAt(r.path)
-		}
-	} else if err := a.visit(coll, g, useValue); err != nil {
-		return err
 	}
 	if pred == nil {
 		return nil
@@ -1021,10 +1327,14 @@ func uniqItems(list ast.Node) error {
 	return nil
 }
 
-// uniqueItems rejects lists whose items unique can't compare. Items of
-// unknown type, such as those of google.protobuf.Value, are left for unique
-// to check when it runs.
+// uniqueItems rejects values that aren't lists, and lists whose items
+// unique can't compare. Items of unknown type, such as those of
+// google.protobuf.Value, are left for unique to check when it runs.
 func uniqueItems(list ast.Node) error {
+	nt := list.Nature()
+	if t := nt.Type; t != nil && t.Kind() != reflect.Interface && (t == reflect.TypeFor[[]byte]() || nt.Kind != reflect.Slice && nt.Kind != reflect.Array) {
+		return fmt.Errorf("unique takes a list, but %s is %s", text(list), t)
+	}
 	var found string
 	if lit, ok := list.(*ast.ArrayNode); ok {
 		for _, item := range lit.Nodes {
@@ -1032,7 +1342,7 @@ func uniqueItems(list ast.Node) error {
 				break
 			}
 		}
-	} else if nt := list.Nature(); nt.Kind == reflect.Slice || nt.Kind == reflect.Array {
+	} else if nt.Kind == reflect.Slice || nt.Kind == reflect.Array {
 		found = notUnique(nt.Elem(nil).Type)
 	}
 	if found != "" {
@@ -1100,7 +1410,9 @@ func (a *analyzer) compared(operand *ast.Node, other ast.Node, g guards) error {
 				return err
 			}
 			if rd := a.reads(r); rd != nil && len(r.path) > 0 {
-				rd.add(r.path, true)
+				// Items and values nothing reads convert to nil, so
+				// reading whether one is set reads it whole.
+				rd.add(r.path, r.path[len(r.path)-1] != itemStep)
 				return nil
 			}
 		}
@@ -1115,6 +1427,7 @@ func (a *analyzer) compared(operand *ast.Node, other ast.Node, g guards) error {
 
 // asserts returns the keys of the values n being truth shows not to be nil.
 func (a *analyzer) asserts(n ast.Node, truth bool) []string {
+	a.step()
 	switch n := n.(type) {
 	case *ast.BinaryNode:
 		switch n.Operator {
@@ -1172,13 +1485,18 @@ func intersect(a, b []string) []string {
 	return slices.DeleteFunc(a, func(k string) bool { return !slices.Contains(b, k) })
 }
 
-// ref is a chain of field reads such as this.a.b or #.a: from root, `this`
-// (0) or the # of predicate scope root-1, the fields in path. It is what
-// partial conversion tracks.
+// ref is a chain of reads of fields, list items and map values, such as
+// this.a.b, #.a or this.m[k].c: from root, `this` (0) or the # of predicate
+// scope root-1, the steps in path, which are field names or itemStep. It is
+// what partial conversion tracks.
 type ref struct {
 	root int
 	path []string
 }
+
+// itemStep is the step of a ref that reads an item of a list or a value of
+// a map, whatever the index or key.
+const itemStep = "[]"
 
 func (a *analyzer) ref(n ast.Node) (ref, bool) {
 	switch n := n.(type) {
@@ -1186,7 +1504,7 @@ func (a *analyzer) ref(n ast.Node) (ref, bool) {
 		if n.Value == "this" {
 			return ref{}, true
 		}
-		if name, ok := strings.CutPrefix(n.Value, thisPrefix); ok {
+		if name, ok := strings.CutPrefix(n.Value, thisPrefix); ok && a.this.kind == messageKind && a.this.md.Fields().ByName(protoreflect.Name(name)) != nil {
 			return ref{path: []string{name}}, true
 		}
 	case *ast.PointerNode:
@@ -1196,37 +1514,44 @@ func (a *analyzer) ref(n ast.Node) (ref, bool) {
 	case *ast.ChainNode:
 		return a.ref(n.Node)
 	case *ast.MemberNode:
-		name, ok := memberName(n)
-		if !ok {
+		if n.Method {
 			return ref{}, false
 		}
 		r, ok := a.ref(n.Node)
-		if !ok || !a.fieldPath(r, name) {
+		if !ok {
 			return ref{}, false
 		}
-		r.path = append(slices.Clip(r.path), name)
+		step, named := memberName(n)
+		switch s := a.refShape(r); s.kind {
+		case messageKind:
+			if !named || s.md.Fields().ByName(protoreflect.Name(step)) == nil {
+				return ref{}, false
+			}
+		case listKind, mapKind:
+			step = itemStep
+		default:
+			return ref{}, false
+		}
+		r.path = append(slices.Clip(r.path), step)
 		return r, true
 	}
 	return ref{}, false
 }
 
-// fieldPath reports whether name is a field of the message r reads.
-func (a *analyzer) fieldPath(r ref, name string) bool {
+// refShape describes the values r reads.
+func (a *analyzer) refShape(r ref) *shape {
 	s := a.this
 	if r.root > 0 {
 		s = a.scopes[r.root-1].item
 	}
-	for _, field := range append(slices.Clip(r.path), name) {
-		if s.kind != messageKind {
-			return false
+	for _, step := range r.path {
+		if step == itemStep {
+			s = s.item
+		} else {
+			s = fieldShape(s.md.Fields().ByName(protoreflect.Name(step)))
 		}
-		fd := s.md.Fields().ByName(protoreflect.Name(field))
-		if fd == nil {
-			return false
-		}
-		s = fieldShape(fd)
 	}
-	return true
+	return s
 }
 
 // memberName returns the field a member node reads, if it is a constant.
@@ -1246,10 +1571,43 @@ func (a *analyzer) reads(r ref) *read {
 	if r.root > 0 {
 		return a.scopes[r.root-1].read
 	}
-	if a.this.kind != messageKind {
-		return nil
-	}
 	return &a.use.reads
+}
+
+// itemsRead analyzes a use of coll, a list or map, that reads its items
+// only through predicates or not at all. When coll is a ref, it returns
+// what is read of the items, nil when not tracked, and reports true: coll
+// isn't read whole. Otherwise the caller analyzes coll as a value.
+func (a *analyzer) itemsRead(coll ast.Node, g guards) (*read, bool, error) {
+	r, ok := a.ref(coll)
+	if !ok || r.root > 0 && len(r.path) == 0 {
+		return nil, false, nil
+	}
+	s, collNil := a.value(coll, g)
+	if s.kind != listKind && s.kind != mapKind {
+		return nil, false, nil
+	}
+	if err := a.chain(coll, g); err != nil {
+		return nil, true, err
+	}
+	if collNil {
+		return nil, true, nilError(coll)
+	}
+	if rd := a.reads(r); rd != nil {
+		return rd.itemsAt(r.path), true, nil
+	}
+	return nil, true, nil
+}
+
+// contains analyzes coll, the right operand of in, which only reads the
+// keys of maps.
+func (a *analyzer) contains(coll ast.Node, g guards) error {
+	if s, _ := a.value(coll, g); s.kind == mapKind {
+		if _, ok, err := a.itemsRead(coll, g); ok {
+			return err
+		}
+	}
+	return a.visit(coll, g, useValue)
 }
 
 // flattenThis rewrites this.<field> into the variable "this.<field>".

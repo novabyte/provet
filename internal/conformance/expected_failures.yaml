@@ -4,27 +4,8 @@
 # Conformance cases provet is expected to fail, by suite. A case that starts
 # passing fails the run too, so remove it from this list.
 
-# Custom rules that read values differently from CEL.
 custom_rules:
-# provet reads unset message fields as nil where CEL reads the default
-# message, and rejects expressions that read through them unguarded when
-# they compile, such as this.e.a == this.f.a.
--   'message_expressions/empty'
--   'message_expression/invalid'
--   'message_expression/valid'
 # The case expects the runtime error of dyn(this).b, a field access CEL
 # only checks when it runs. dyn has no Expr equivalent, and Expr checks
 # field access when it compiles.
 -   'runtime/dyn_incorrect_type'
-
-# Unset proto2 and editions scalars, which have presence, read as nil in
-# provet, where CEL reads their default; reading them other than to compare
-# them, as in this.c % 3 == 0, is rejected when it compiles.
-groups:
--   'custom/invalid'
--   'custom/valid'
-predefined_rules:
--   'proto/2023/predefined_and_custom/invalid'
--   'proto/2023/predefined_and_custom/valid'
--   'proto2/predefined_and_custom/invalid'
--   'proto2/predefined_and_custom/valid'

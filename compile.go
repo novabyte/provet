@@ -547,12 +547,13 @@ func (s *session) value(spec valueSpec) (valuePlan, error) {
 		return plan, compileErr(fd, "", "(provet.v1.field).keys and values apply to the entries of map fields, not to %s", describeValue(spec))
 	}
 
+	var strict *wellFormedTime
 	if s.v.cfg.strictTime && !isList && !isMap && fd.Message() != nil {
 		switch fd.Message().FullName() {
 		case "google.protobuf.Timestamp":
-			plan.rules = append(plan.rules, newWellFormedTime(fd, false))
+			strict = newWellFormedTime(fd, false)
 		case "google.protobuf.Duration":
-			plan.rules = append(plan.rules, newWellFormedTime(fd, true))
+			strict = newWellFormedTime(fd, true)
 		}
 	}
 
@@ -585,6 +586,9 @@ func (s *session) value(spec valueSpec) (valuePlan, error) {
 			return plan, err
 		}
 		plan.rules = append(plan.rules, std...)
+	}
+	if strict != nil {
+		strict.rules, plan.rules = plan.rules, []valueRule{strict}
 	}
 
 	switch {
@@ -679,7 +683,7 @@ func (s *session) standard(spec valueSpec, typ protoreflect.FieldDescriptor, typ
 	}
 
 	valueFd := fd
-	if fd.Message() != nil && wellKnown[fd.Message().FullName()].wrapper {
+	if fd.Message() != nil && wellKnown[fd.Message().FullName()].wrapper && !fd.IsMap() && (!fd.IsList() || spec.item) {
 		valueFd = fd.Message().Fields().ByName("value")
 	}
 	msg, err := reparseRules(typeRules, s.v.cfg.resolver)
@@ -753,7 +757,7 @@ func (s *session) predefined(c *ruleCtx) ([]valueRule, error) {
 		if err != nil {
 			return nil, compileErr(ext, "", "failed to read predefined rule options: %w", err)
 		}
-		if err := s.checkKnown(cel.ProtoReflect(), ext, isRule("cel")); err != nil {
+		if err = s.checkKnown(cel.ProtoReflect(), ext, isRule("cel")); err != nil {
 			return nil, err
 		}
 		if len(cel.GetCel()) > 0 {
@@ -763,17 +767,17 @@ func (s *session) predefined(c *ruleCtx) ([]valueRule, error) {
 		if err != nil {
 			return nil, compileErr(ext, "", "failed to read provet predefined rule options: %w", err)
 		}
-		if err := s.checkKnown(rules.ProtoReflect(), ext, anyRule); err != nil {
+		if err = s.checkKnown(rules.ProtoReflect(), ext, anyRule); err != nil {
 			return nil, err
 		}
 		if len(rules.GetExpr()) == 0 {
 			continue
 		}
-		if err := checkRuleIDs(ext, map[string]bool{}, rules.GetExpr(), nil); err != nil {
+		if err = checkRuleIDs(ext, map[string]bool{}, rules.GetExpr(), nil); err != nil {
 			return nil, err
 		}
 		if md := ext.Message(); md != nil {
-			if err := s.v.shapeErr(md); err != nil {
+			if err = s.v.shapeErr(md); err != nil {
 				return nil, err
 			}
 		}
@@ -800,7 +804,8 @@ func (s *session) predefined(c *ruleCtx) ([]valueRule, error) {
 }
 
 // finish decides which new plans have anything to check, then drops the
-// fields and nested plans that don't, so validation never visits them. It
+// fields and nested plans that don't, so validation never visits them, and
+// marks the plans and maps whose rules call functions of WithFunction. It
 // returns the distinct compilation errors of the new plans. Nested plans
 // come first in s.fresh, so without cycles one pass settles them all.
 func (s *session) finish() []error {
@@ -827,6 +832,21 @@ func (s *session) finish() []error {
 		for _, f := range plan.fields {
 			add(f.err)
 			f.value.prune()
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, plan := range s.fresh {
+			if !plan.calls && plan.callsFunctions() {
+				plan.calls, changed = true, true
+			}
+		}
+	}
+	for _, plan := range s.fresh {
+		for _, f := range plan.fields {
+			if p := &f.value; p.keys != nil {
+				p.sortFirst = p.keys.callsFunctions() || p.values.callsFunctions()
+			}
 		}
 	}
 	return errs

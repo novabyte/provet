@@ -4,6 +4,8 @@
 package provet
 
 import (
+	"slices"
+
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -21,6 +23,28 @@ type messagePlan struct {
 	// active is false when neither the message nor anything nested in it has
 	// rules, so Validate can skip it entirely.
 	active bool
+	// calls is set when the message's rules, or those of anything nested in
+	// it, call functions of WithFunction.
+	calls bool
+}
+
+func (p *messagePlan) callsFunctions() bool {
+	return slices.ContainsFunc(p.rules, func(c messageCheck) bool { return callsFunctions(c.rule) }) ||
+		slices.ContainsFunc(p.fields, func(f *fieldPlan) bool { return f.value.callsFunctions() })
+}
+
+// callsFunctions reports whether rule, a messageRule or valueRule, calls
+// functions of WithFunction.
+func callsFunctions(rule any) bool {
+	switch r := rule.(type) {
+	case *exprSet:
+		return r.calls
+	case *wrapped:
+		return slices.ContainsFunc(r.rules, func(r valueRule) bool { return callsFunctions(r) })
+	case *wellFormedTime:
+		return slices.ContainsFunc(r.rules, func(r valueRule) bool { return callsFunctions(r) })
+	}
+	return false
 }
 
 // messageCheck is a message level rule and the descriptor filters see for
@@ -67,6 +91,9 @@ type valuePlan struct {
 	// keys and values validate each entry of a map, in key order.
 	keys, values *valuePlan
 	compareKeys  func(a, b mapEntry) int
+	// sortFirst sorts the entries of a map before checking them, rather
+	// than only once something fails; see validateEntries.
+	sortFirst bool
 	// ignoreZero skips list items and map entries equal to zero.
 	ignoreZero bool
 	zero       protoreflect.Value
@@ -78,6 +105,14 @@ func (p *valuePlan) isActive() bool {
 		(p.items != nil && p.items.isActive()) ||
 		(p.keys != nil && p.keys.isActive()) ||
 		(p.values != nil && p.values.isActive())
+}
+
+func (p *valuePlan) callsFunctions() bool {
+	return slices.ContainsFunc(p.rules, func(r valueRule) bool { return callsFunctions(r) }) ||
+		(p.message != nil && p.message.calls) ||
+		(p.items != nil && p.items.callsFunctions()) ||
+		(p.keys != nil && p.keys.callsFunctions()) ||
+		(p.values != nil && p.values.callsFunctions())
 }
 
 func (p *valuePlan) prune() {

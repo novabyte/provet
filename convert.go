@@ -123,8 +123,18 @@ func listOfNils(v protoreflect.Value) any {
 	return make([]any, v.List().Len())
 }
 
+// nilValue converts the values of a map that expressions never read, such
+// as one only passed to len or keys.
+func nilValue(protoreflect.Value) any {
+	return nil
+}
+
 func (b *convBuilder) mapOf(fd protoreflect.FieldDescriptor) converter {
-	value := b.single(fd.MapValue())
+	return mapOf(fd, b.single(fd.MapValue()))
+}
+
+// mapOf converts maps of fd, converting their values with value.
+func mapOf(fd protoreflect.FieldDescriptor, value converter) converter {
 	switch fd.MapKey().Kind() {
 	case protoreflect.StringKind:
 		return func(v protoreflect.Value) any {
@@ -211,32 +221,59 @@ func (b *convBuilder) partial(md protoreflect.MessageDescriptor, r *read, prefix
 		if fd == nil {
 			continue
 		}
-		sub := r.fields[name]
-		var conv converter
-		switch {
-		case sub.whole:
-			conv = b.field(fd)
-		case sub.items != nil && fd.IsList():
-			switch item := structuredMessage(fd, true); {
-			case item == nil || sub.items.whole:
-				conv = b.field(fd)
-			case len(sub.items.fields) == 0:
-				conv = listOfNils
-			default:
-				mc := &messageConv{fields: b.partial(item, sub.items, "")}
-				conv = listOf(func(v protoreflect.Value) any { return mc.convert(v.Message()) })
-			}
-		case len(sub.fields) > 0:
-			if m := structuredMessage(fd, false); m != nil {
-				mc := &messageConv{fields: b.partial(m, sub, "")}
-				conv = func(v protoreflect.Value) any { return mc.convert(v.Message()) }
-			} else {
-				conv = b.field(fd)
-			}
-		}
-		out = append(out, newFieldConv(fd, prefix+name, conv))
+		out = append(out, newFieldConv(fd, prefix+name, b.partialField(fd, r.fields[name])))
 	}
 	return out
+}
+
+// fieldReads converts what r reads of the values of fd, all of them when
+// whole is set or r reads nothing of them.
+func (b *convBuilder) fieldReads(fd protoreflect.FieldDescriptor, r *read, whole bool) converter {
+	if !whole {
+		if conv := b.partialField(fd, r); conv != nil {
+			return conv
+		}
+	}
+	return b.field(fd)
+}
+
+// partialField converts what r reads of the values of fd: of the items of
+// lists and the values of maps of messages, and of the fields of messages.
+// It returns nil when r only reads whether fd is set.
+func (b *convBuilder) partialField(fd protoreflect.FieldDescriptor, r *read) converter {
+	switch {
+	case r.whole:
+		return b.field(fd)
+	case r.items != nil:
+		var md protoreflect.MessageDescriptor
+		switch {
+		case fd.IsMap():
+			md = structuredMessage(fd.MapValue(), false)
+		case fd.IsList():
+			md = structuredMessage(fd, true)
+		}
+		switch {
+		case md == nil || r.items.whole:
+			return b.field(fd)
+		case len(r.items.fields) == 0 && fd.IsMap():
+			return mapOf(fd, nilValue)
+		case len(r.items.fields) == 0:
+			return listOfNils
+		}
+		mc := &messageConv{fields: b.partial(md, r.items, "")}
+		item := func(v protoreflect.Value) any { return mc.convert(v.Message()) }
+		if fd.IsMap() {
+			return mapOf(fd, item)
+		}
+		return listOf(item)
+	case len(r.fields) > 0:
+		if md := structuredMessage(fd, false); md != nil {
+			mc := &messageConv{fields: b.partial(md, r, "")}
+			return func(v protoreflect.Value) any { return mc.convert(v.Message()) }
+		}
+		return b.field(fd)
+	}
+	return nil
 }
 
 // jsonValue converts a Struct, Value or ListValue to JSON-like Go values.

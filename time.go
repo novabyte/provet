@@ -154,12 +154,14 @@ func validDuration(secs, nanos int64) bool {
 }
 
 // wellFormedTime rejects Timestamps or Durations that are out of range or
-// not normalized; see WithStrictTime.
+// not normalized; see WithStrictTime. Only values it accepts are checked
+// against rules, the other rules of the value.
 type wellFormedTime struct {
 	fields timeFields
 	valid  func(secs, nanos int64) bool
 	site   *site
 	msg    string
+	rules  []valueRule
 }
 
 func newWellFormedTime(fd protoreflect.FieldDescriptor, duration bool) *wellFormedTime {
@@ -175,5 +177,11 @@ func newWellFormedTime(fd protoreflect.FieldDescriptor, duration bool) *wellForm
 func (w *wellFormedTime) check(st *state, val protoreflect.Value) {
 	if !w.valid(w.fields.read(val)) {
 		st.add(w.site, w.msg, val, protoreflect.Value{})
+		return
+	}
+	for _, r := range w.rules {
+		if r.check(st, val); st.stop() {
+			return
+		}
 	}
 }

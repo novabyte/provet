@@ -115,18 +115,26 @@ func WithFilter(f Filter) ValidateOption {
 
 // WithMessages compiles the rules of the given messages, and of everything
 // they reference, in New, so the first Validate call doesn't pay for it and
-// rule errors surface early.
+// rule errors surface early. Nil messages are skipped.
 func WithMessages(msgs ...proto.Message) ValidatorOption {
 	return validatorOption(func(c *validatorConfig) {
 		for _, m := range msgs {
-			c.messages = append(c.messages, m.ProtoReflect().Descriptor())
+			if m != nil {
+				c.messages = append(c.messages, m.ProtoReflect().Descriptor())
+			}
 		}
 	})
 }
 
 // WithMessageDescriptors is WithMessages for descriptors.
 func WithMessageDescriptors(descs ...protoreflect.MessageDescriptor) ValidatorOption {
-	return validatorOption(func(c *validatorConfig) { c.messages = append(c.messages, descs...) })
+	return validatorOption(func(c *validatorConfig) {
+		for _, d := range descs {
+			if d != nil {
+				c.messages = append(c.messages, d)
+			}
+		}
+	})
 }
 
 // WithServices compiles the rules of the request messages of every method of
@@ -173,10 +181,11 @@ func WithAllowUnknownRules() ValidatorOption {
 // or not normalized (nanos out of range, or seconds and nanos of different
 // signs), reporting them with the rule IDs "timestamp.valid" and
 // "duration.valid". It applies to every Timestamp and Duration field,
-// including those without rules. Without it, such values are normalized
-// before rules check them, as Protovalidate does: Timestamps are carried over
-// into seconds, and Durations are summed and clamped to the range of
-// time.Duration.
+// including those without rules. The other rules of such a field, standard
+// or custom, only check values that pass. Without it, such values are
+// normalized before rules check them, as Protovalidate does: Timestamps are
+// carried over into seconds, and Durations are summed and clamped to the
+// range of time.Duration.
 func WithStrictTime() ValidatorOption {
 	return validatorOption(func(c *validatorConfig) { c.strictTime = true })
 }
@@ -188,6 +197,14 @@ func WithStrictTime() ValidatorOption {
 // context.Context first is called with the context of the Validate call
 // there, which expressions don't pass: isAllowed(this) calls a function
 // declared as new(func(context.Context, string) bool).
+//
+// Results of a signature whose return type can hold nil (an interface such
+// as any, a pointer, map, slice, function or channel) can be nil, so rules
+// must handle them as they handle unset fields: compare them, give them a
+// default with ??, or declare them with let and check them first, as in
+// let r = lookup(this); r == nil || len(r) < 10. See the package
+// documentation. Work the function does doesn't count towards
+// WithMaxRuleIterations.
 //
 // New fails if fn is nil, if a signature isn't a typed nil function
 // pointer whose function returns a value, or a value and an error, or if
@@ -201,12 +218,20 @@ func WithFunction(name string, fn func(args ...any) (any, error), signatures ...
 	})
 }
 
-// WithMaxRuleIterations caps how many times the closures of a custom rule
-// may run in one evaluation of it: the predicates of all, any, filter, map,
-// reduce and the other builtins that take one, nested ones included. A rule
-// that exceeds n fails with a RuntimeError, which bounds rules whose work
-// grows faster than their input, such as nested predicates over a long
-// list. n <= 0 removes the limit, which is the default.
+// WithMaxRuleIterations caps how many iterations one evaluation of a custom
+// rule may run. Each run of a closure counts one: the predicates of all,
+// any, filter, map, reduce and the other builtins that take one, nested ones
+// included. Inside closures, builtins and operators that walk a list or map
+// also count its length: in on a list, == and != on lists and maps, sum and
+// count without a predicate, max, min, mean, median, sort, uniq, unique,
+// join, concat, flatten, reverse, keys, values, toPairs, fromPairs, merge,
+// toJSON and string. Lists and maps written in the expression don't count,
+// nor does work done without walking, as in x in 1..10 or sum(1..n), work
+// outside closures, which a rule does once, or that of functions of
+// WithFunction. A rule that exceeds n fails with a RuntimeError, which
+// bounds rules whose work grows faster than their input, such as nested
+// predicates over a long list, or all(this.ids, # in this.ids). n <= 0
+// removes the limit, which is the default.
 func WithMaxRuleIterations(n int) ValidatorOption {
 	return validatorOption(func(c *validatorConfig) { c.maxIterations = max(n, 0) })
 }

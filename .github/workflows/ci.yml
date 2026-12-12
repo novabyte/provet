@@ -12,10 +12,17 @@ on:
 permissions:
     contents: 'read'
 
+# A push to a pull request cancels its runs in progress. Every push to main
+# runs to the end, in a group of its own.
+concurrency:
+    group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+    cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
+
 jobs:
     provet:
         name: 'provet (Go ${{ matrix.go }})'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 20
         strategy:
             fail-fast: false
             matrix:
@@ -43,9 +50,43 @@ jobs:
                     --expected_failures=expected_failures.yaml "$RUNNER_TEMP/provet-conformance"
             working-directory: 'internal/conformance'
 
+    provet-os:
+        name: 'provet (${{ matrix.os }}, Go ${{ matrix.go }})'
+        runs-on: '${{ matrix.os }}'
+        timeout-minutes: 30
+        defaults:
+            run:
+                shell: 'bash'
+        strategy:
+            fail-fast: false
+            matrix:
+                os:
+                - 'macos-latest'
+                - 'windows-latest'
+                go:
+                - 'go.mod'
+                - 'stable'
+                include:
+                -   go: 'go.mod'
+                    go-version-file: 'go.mod'
+                -   go: 'stable'
+                    go-version: 'stable'
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: '${{ matrix.go-version }}'
+                go-version-file: '${{ matrix.go-version-file }}'
+        # On Windows the race detector needs cgo and a C toolchain the
+        # runner image doesn't promise; Linux and macOS run it.
+        -   name: 'Unit tests'
+            run: "go test ${{ runner.os != 'Windows' && '-race' || '' }} ./..."
+
     coverage:
         name: 'coverage'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 20
         steps:
         -   uses: 'actions/checkout@v6'
         -   uses: 'actions/setup-go@v6'
@@ -75,6 +116,7 @@ jobs:
     fuzz:
         name: 'fuzz (${{ matrix.target }})'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
         strategy:
             fail-fast: false
             matrix:
@@ -110,6 +152,7 @@ jobs:
     govulncheck:
         name: 'govulncheck'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 10
         steps:
         -   uses: 'actions/checkout@v6'
         -   uses: 'actions/setup-go@v6'
@@ -125,6 +168,7 @@ jobs:
     staticcheck:
         name: 'staticcheck (${{ matrix.module }})'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
         strategy:
             fail-fast: false
             matrix:
@@ -144,6 +188,7 @@ jobs:
     buf:
         name: 'buf lint'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 10
         steps:
         -   uses: 'actions/checkout@v6'
         -   uses: 'bufbuild/buf-action@v1'
@@ -155,6 +200,7 @@ jobs:
     drift:
         name: 'drift (gofmt, go mod tidy, buf generate)'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
         steps:
         -   uses: 'actions/checkout@v6'
         -   uses: 'actions/setup-go@v6'

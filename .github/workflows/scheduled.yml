@@ -51,6 +51,7 @@ jobs:
     govulncheck:
         name: 'govulncheck'
         runs-on: 'ubuntu-latest'
+        timeout-minutes: 10
         steps:
         -   uses: 'actions/checkout@v6'
         -   uses: 'actions/setup-go@v6'
@@ -62,3 +63,37 @@ jobs:
         -   name: 'Conformance runner'
             run: 'go tool govulncheck ./...'
             working-directory: 'internal/conformance'
+
+    # provet runs Expr's compile steps by hand and classifies its builtins,
+    # so a new Expr release can break it. This runs the tests and the
+    # conformance suite with the latest release, without committing it.
+    expr-latest:
+        name: 'latest Expr'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 30
+        steps:
+        -   uses: 'actions/checkout@v6'
+        -   uses: 'actions/setup-go@v6'
+            with:
+                cache-dependency-path: '**/go.sum'
+                go-version: 'stable'
+        -   name: 'Upgrade Expr'
+            run: |
+                go get github.com/expr-lang/expr@latest
+                (cd internal/conformance && go get github.com/expr-lang/expr@latest)
+                echo "Testing with $(go list -m github.com/expr-lang/expr)" | tee -a "$GITHUB_STEP_SUMMARY"
+        -   name: 'Unit tests'
+            run: 'go test -race ./...'
+        -   name: 'Conformance runner tests'
+            run: 'go test ./...'
+            working-directory: 'internal/conformance'
+        -   name: 'Conformance suite'
+            run: |
+                go build -o "$RUNNER_TEMP/provet-conformance" .
+                go tool protovalidate-conformance --strict_message --strict_error \
+                    --expected_failures=expected_failures.yaml "$RUNNER_TEMP/provet-conformance"
+            working-directory: 'internal/conformance'
+        -   name: 'Report the break'
+            if: 'failure()'
+            run: |
+                echo "::error::provet fails with $(go list -m github.com/expr-lang/expr); see AGENTS.md on Expr upgrades"

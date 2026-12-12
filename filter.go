@@ -42,8 +42,11 @@ func (f FilterFunc) ShouldValidate(path Path, desc protoreflect.Descriptor) bool
 // oneof's fields.
 //
 // As in AIP-134, a mask with no paths, or with the path "*", updates the
-// whole message: everything is checked then, as without a filter.
+// whole message: everything is checked then, as without a filter. Empty
+// paths, such as the one strings.Split makes of an empty mask, are ignored,
+// so a mask with only empty paths checks everything too.
 func FieldMaskFilter(paths ...string) Filter {
+	paths = slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return p == "" })
 	if len(paths) == 0 || slices.Contains(paths, "*") {
 		return everything{}
 	}

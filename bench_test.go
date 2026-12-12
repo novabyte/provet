@@ -28,6 +28,7 @@ func BenchmarkExpr(b *testing.B) {
 		{"now", "NowTwice", `n: 1`},
 		{"nested_presence", "HasTree", `tree { title: "t"` + strings.Repeat(` leaves { a: "aaaa" b: 123456 }`, 20) + ` }`},
 		{"nested_fields", "Reads", `tree { first { a: "x" }` + strings.Repeat(` leaves { a: "aaaa" b: 123456 }`, 20) + ` } limit: 1`},
+		{"field_predicate_100", "FieldItems", benchLeaves(100)},
 	} {
 		benches = append(benches, bench{bm.name, message(b, bm.msg, bm.text)})
 	}
